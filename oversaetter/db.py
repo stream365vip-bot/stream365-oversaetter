@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS manual (    -- trin C4: valgt med knappen "Oversæt n
     added_at TEXT NOT NULL,
     source TEXT                    -- "oversaet-nu" eller "proev-igen"
 );
+CREATE TABLE IF NOT EXISTS rush (      -- ønsket i guiden (Fangarr Find og ønsk): forrest i køen, ingen batch
+    key TEXT PRIMARY KEY,          -- "movie:12" / "episode:345"
+    added_at TEXT NOT NULL,
+    source TEXT
+);
 """
 
 # Kolonner tilføjet efter første version. Ældre databaser får dem automatisk, uden at miste rækker.
@@ -142,6 +147,17 @@ class Database:
             for name, kind in columns.items():
                 if name not in existing:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+    # --- ønsker fra guiden (rush) -------------------------------------------------------------------
+    RUSH_DAYS = 7
+
+    def rush_keys(self) -> set[str]:
+        """Titler ønsket i guiden inden for de seneste RUSH_DAYS dage (forrest i køen, oversættes uden batch)."""
+        since = (now() - timedelta(days=self.RUSH_DAYS)).isoformat(timespec="seconds")
+        try:
+            return {r[0] for r in self.conn.execute("SELECT key FROM rush WHERE added_at >= ?", (since,))}
+        except sqlite3.Error:
+            return set()
 
     def get(self, key: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM items WHERE key = ?", (key,)).fetchone()

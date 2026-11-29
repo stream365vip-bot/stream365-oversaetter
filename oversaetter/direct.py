@@ -378,6 +378,7 @@ class DirectTranslator:
         context_for=None,
         glossaries_for=None,
         batch_ids: DbBatchIds | None = None,
+        no_batch=None,
     ):
         """context_for(cand) -> kontekstblok eller None; glossaries_for(cand) -> tidligere ordlister (JSON) i serien.
 
@@ -387,10 +388,18 @@ class DirectTranslator:
         self.run_cmd, self.sleep, self.clock = run_cmd, sleep, clock
         self.context_for, self.glossaries_for = context_for, glossaries_for
         self.batch_ids = batch_ids
+        self.no_batch = no_batch  # ønsket i guiden: oversættes direkte (fuld pris), så tiden kan forudsiges
 
     def batch_api(self, cand: Candidate) -> BatchApi | None:
         """BATCH_API=true: Message Batch for bid 2 og frem; en gemt batch (fra før en genstart) hentes i stedet."""
         if not self.cfg.batch_api:
+            return None
+        if (
+            self.no_batch is not None
+            and self.no_batch(cand.key)
+            and not (self.batch_ids and self.batch_ids.saved(cand.key))
+        ):
+            log.info("%s er ønsket i guiden - oversættes direkte uden batch", cand.title)
             return None
         saved = self.batch_ids.saved(cand.key) if self.batch_ids is not None else None
         if saved:

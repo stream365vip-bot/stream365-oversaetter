@@ -19,6 +19,9 @@ Trin C4 (knapperne i Fangarr) - de eneste kald, der ændrer noget, og kun i Over
 - POST /api/translate   {"series_id": 12, "seasons": [1, 2]} | {"movie_id": 7}  -> "Oversæt nu"
 - POST /api/items/retry {"key": "episode:345"}  -> "Prøv igen"
 - POST /api/items/skip  {"key": "episode:345"}  -> "Opgiv"
+- POST /api/rush       {"movie_id": 7} | {"episode_ids": [1, 2]}
+                       -> ønsket i guiden (Fangarr Find og ønsk): forrest i køen og oversættes uden batch (fuld pris),
+                          så tiden kan forudsiges. Titler uden tekst at oversætte vises IKKE før tid (Jespers regel).
 """
 
 from __future__ import annotations
@@ -107,6 +110,8 @@ class Api:
         out["poll_minutes"] = self.cfg.poll_minutes
         out["new_warning"] = getattr(r, "new_warning", None) if r is not None else None
         out["usd_to_dkk"] = self.cfg.usd_to_dkk
+        cur = getattr(r, "current", None) if r is not None else None
+        out["key"] = cur[0] if cur else None
         return out
 
     def items(self, query: dict[str, str]) -> dict:
@@ -240,12 +245,17 @@ class Api:
                     (len(VERIFY_MINUTES), since),
                 ).fetchall()
             states = {
-                row["key"]: (row["status"], row["reason"])
+                row["key"]: (row["status"], row["reason"], row["started_at"])
                 for row in conn.execute(
-                    f"SELECT key, status, reason FROM items WHERE key IN ({', '.join('?' for _ in waiting) or 'NULL'})",
+                    "SELECT key, status, reason, started_at FROM items "
+                    f"WHERE key IN ({', '.join('?' for _ in waiting) or 'NULL'})",
                     [w["key"] for w in waiting],
                 ).fetchall()
             }
+            try:
+                rush = {r[0] for r in conn.execute("SELECT key FROM rush")}
+            except sqlite3.Error:
+                rush = set()
         finally:
             conn.close()
 
@@ -262,7 +272,10 @@ class Api:
                 d["reveal_by"] = (at + timedelta(hours=safety)).isoformat(timespec="seconds")
             except (TypeError, ValueError):
                 d["age_hours"], d["reveal_by"] = None, None
-            d["translation"], d["translation_reason"] = states.get(w["key"], (None, None))
+            d["translation"], d["translation_reason"], d["translation_started"] = states.get(
+                w["key"], (None, None, None)
+            )
+            d["rush"] = w["key"] in rush
             out["waiting"].append(d)
         out["shown"] = [clean(x) for x in shown]
         out["plex_missing"] = [clean(x) for x in missing]
@@ -301,13 +314,16 @@ class Api:
             wake.set()
 
     def handle_post(self, path: str, body: dict) -> tuple[int, dict]:
-        if path not in ("/api/translate", "/api/items/retry", "/api/items/skip"):
+        if path not in ("/api/translate", "/api/items/retry", "/api/items/skip", "/api/rush"):
             return 404, {"error": "findes ikke"}
         sonarr, radarr, bazarr = self.clients()
         with self._write_lock:
             db = self._rw()
             try:
-                if path == "/api/translate":
+                if path == "/api/rush":
+                    out = knap.rush(db, sonarr, radarr, bazarr, body)
+                    log.info("Guiden: %s ønsket - forrest i køen uden batch (%d lagt i kø)", out["title"], out["added"])
+                elif path == "/api/translate":
                     if isinstance(body.get("movie_id"), int):
                         out = knap.translate_movie(db, radarr, bazarr, body["movie_id"])
                     elif isinstance(body.get("series_id"), int) and isinstance(body.get("seasons"), list):

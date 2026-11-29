@@ -181,6 +181,48 @@ def translate_movie(db: Database, radarr, bazarr, radarr_id: int) -> dict:
     return {"added": 1, "title": title}
 
 
+def rush(db: Database, sonarr, radarr, bazarr, body: dict) -> dict:
+    """Ønsket i guiden (Fangarr Find og ønsk): læg titlen forrest i køen og oversæt uden batch.
+    body: {"movie_id": 7} eller {"episode_ids": [1, 2]}. Intet vises før tid - reglen om danske tekster gælder."""
+    keys: list[tuple[str, str, int, int | None, str]] = []
+    if isinstance(body.get("movie_id"), int):
+        movie = radarr.movie(body["movie_id"])
+        keys.append(
+            (
+                f"movie:{body['movie_id']}",
+                "movie",
+                body["movie_id"],
+                None,
+                movie.get("title") or f"film {body['movie_id']}",
+            )
+        )
+    elif isinstance(body.get("episode_ids"), list) and body["episode_ids"]:
+        for eid in body["episode_ids"][:100]:
+            if isinstance(eid, int):
+                ep = sonarr.episode(eid) or {}
+                keys.append((f"episode:{eid}", "episode", eid, ep.get("seriesId"), ep.get("title") or f"afsnit {eid}"))
+    if not keys:
+        raise ValueError("angiv movie_id eller episode_ids")
+    manual = _manual_keys(db)
+    added = 0
+    for key, kind, ident, series_id, title in keys:
+        row = db.get(key)
+        if (
+            (row is None or row["status"] not in BUSY)
+            and key not in manual
+            and (row is None or row["status"] != "faerdig")
+        ):
+            _add(db, key, kind, ident, series_id, title, "guiden")
+            added += 1
+        db.conn.execute(
+            "INSERT INTO rush (key, added_at, source) VALUES (?, ?, 'guiden') "
+            "ON CONFLICT(key) DO UPDATE SET added_at = excluded.added_at",
+            (key, iso(datetime.now(UTC))),
+        )
+    db.conn.commit()
+    return {"added": added, "rush": len(keys), "title": keys[0][4]}
+
+
 def _parse_key(key: str) -> tuple[str, int]:
     kind, _, ident = key.partition(":")
     if kind not in ("movie", "episode") or not ident.isdigit():

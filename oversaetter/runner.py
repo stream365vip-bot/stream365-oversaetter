@@ -128,6 +128,9 @@ class Runner:
             stats.lookup_errors,
             stats.unknown,
         )
+        rush = self.db.rush_keys()
+        if rush:  # ønsket i guiden: forrest i køen (sorteringen er stabil, så resten beholder rækkefølgen)
+            candidates.sort(key=lambda c: 0 if c.key in rush else 1)
         self.queue = len(candidates)
         for cand in candidates:
             if self.stopping or self.in_pause():
@@ -585,6 +588,7 @@ class Runner:
             context_for=self.context_for,
             glossaries_for=self.glossaries_for,
             batch_ids=DbBatchIds(self.db, on_save=self._batch_saved),
+            no_batch=lambda key: key in self.db.rush_keys(),
         )
         out = direct.translate(cand, en, desc, label, by_name)
         self.db.upsert(cand.key, en_hi=int(out.en_hi))

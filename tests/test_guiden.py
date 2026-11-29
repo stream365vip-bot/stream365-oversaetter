@@ -46,3 +46,15 @@ def test_no_text_wish_still_waits(arr, tmp_path, plex):  # noqa: F811
     db.conn.execute("INSERT INTO rush (key, added_at) VALUES ('movie:1', ?)", (iso(NOW),))
     db.conn.commit()
     assert r.run_once() == 0 and rows(db)["movie:1"]["status"] == "venter" and refreshes(plex) == []
+
+
+def test_api_wake_wakes_reveal_and_round(arr, tmp_path):  # noqa: F811
+    import threading
+    from types import SimpleNamespace
+
+    a, r, db = make_api(arr, tmp_path)
+    r.wake = threading.Event()
+    r.revealer = SimpleNamespace(wake=threading.Event())
+    code, out = a.handle_post("/api/wake", {})
+    assert code == 200 and out == {"ok": True, "reveal": True}
+    assert r.wake.is_set() and r.revealer.wake.is_set()

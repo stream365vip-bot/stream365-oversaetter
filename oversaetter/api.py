@@ -19,6 +19,7 @@ Trin C4 (knapperne i Fangarr) - de eneste kald, der ændrer noget, og kun i Over
 - POST /api/translate   {"series_id": 12, "seasons": [1, 2]} | {"movie_id": 7}  -> "Oversæt nu"
 - POST /api/items/retry {"key": "episode:345"}  -> "Prøv igen"
 - POST /api/items/skip  {"key": "episode:345"}  -> "Opgiv"
+- POST /api/wake       {} -> kig efter nye importer og start en runde nu (ønsket fil lige lagt på serveren)
 - POST /api/rush       {"movie_id": 7} | {"episode_ids": [1, 2]}
                        -> ønsket i guiden (Fangarr Find og ønsk): forrest i køen og oversættes uden batch (fuld pris),
                           så tiden kan forudsiges. Titler uden tekst at oversætte vises IKKE før tid (Jespers regel).
@@ -313,7 +314,18 @@ class Api:
         if wake is not None:
             wake.set()
 
+    def wake_now(self) -> dict:
+        """POST /api/wake (Fangarr Find og ønsk): en ønsket fil er lige lagt på serveren - kig efter nye importer nu
+        (udgivelsen) og start en runde (oversættelsen) i stedet for at vente på næste interval. Ændrer intet andet."""
+        r = getattr(self.runner, "revealer", None) if self.runner is not None else None
+        if r is not None:
+            r.wake.set()
+        self._wake()
+        return {"ok": True, "reveal": r is not None}
+
     def handle_post(self, path: str, body: dict) -> tuple[int, dict]:
+        if path == "/api/wake":
+            return 200, self.wake_now()
         if path not in ("/api/translate", "/api/items/retry", "/api/items/skip", "/api/rush"):
             return 404, {"error": "findes ikke"}
         sonarr, radarr, bazarr = self.clients()

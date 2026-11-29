@@ -1,4 +1,4 @@
-"""Ønsker fra guiden (Fangarr Find og ønsk, 29.11.2026): forrest i køen, ingen batch, og og titler uden tekst vises
+"""Ønsker fra guiden (Fangarr Find og ønsk, 29.11.2026): forrest i køen, ingen batch, og titler uden tekst vises
 stadig ikke før tid. Alt med fakes."""
 
 import logging

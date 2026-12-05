@@ -588,7 +588,7 @@ class Runner:
             context_for=self.context_for,
             glossaries_for=self.glossaries_for,
             batch_ids=DbBatchIds(self.db, on_save=self._batch_saved),
-            no_batch=lambda key: key in self.db.rush_keys(),
+            no_batch=None if self.cfg.rush_batch else (lambda key: key in self.db.rush_keys()),
         )
         out = direct.translate(cand, en, desc, label, by_name)
         self.db.upsert(cand.key, en_hi=int(out.en_hi))

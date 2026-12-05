@@ -9,9 +9,21 @@ from tests.test_trin_c3 import NOW, arr, make, movie, plex, refreshes, rows  # n
 from tests.test_trin_c4 import make_api
 
 
-def test_rush_skips_the_batch(arr, tmp_path, caplog):  # noqa: F811
+def test_rush_uses_the_batch_by_default(arr, tmp_path, caplog):  # noqa: F811
     long_movie(arr)
     r, db, claude = setup(arr, tmp_path)
+    db.conn.execute("INSERT INTO rush (key, added_at) VALUES ('movie:1', ?)", (iso(),))
+    db.conn.commit()
+    with caplog.at_level(logging.INFO, logger="oversaetter"):
+        r.run_once()
+    assert direct_firsts(claude) == [1] and [x["custom_id"] for x in claude.batches.requests] == ["2", "3"]
+    assert not any("oversættes direkte uden batch" in rec.message for rec in caplog.records)
+    assert db.get("movie:1")["status"] == "faerdig"
+
+
+def test_rush_skips_the_batch_when_switched_off(arr, tmp_path, caplog):  # noqa: F811
+    long_movie(arr)
+    r, db, claude = setup(arr, tmp_path, rush_batch=False)
     db.conn.execute("INSERT INTO rush (key, added_at) VALUES ('movie:1', ?)", (iso(),))
     db.conn.commit()
     with caplog.at_level(logging.INFO, logger="oversaetter"):

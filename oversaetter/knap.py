@@ -182,7 +182,7 @@ def translate_movie(db: Database, radarr, bazarr, radarr_id: int) -> dict:
 
 
 def rush(db: Database, sonarr, radarr, bazarr, body: dict) -> dict:
-    """Ønsket i guiden (Fangarr Find og ønsk): læg titlen forrest i køen og oversæt uden batch.
+    """Ønsket i guiden (Fangarr Find og ønsk): læg titlen forrest i køen (RUSH_BATCH styrer batch).
     body: {"movie_id": 7} eller {"episode_ids": [1, 2]}. Intet vises før tid - reglen om danske tekster gælder."""
     keys: list[tuple[str, str, int, int | None, str]] = []
     if isinstance(body.get("movie_id"), int):

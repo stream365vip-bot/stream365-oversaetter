@@ -21,7 +21,7 @@ Trin C4 (knapperne i Fangarr) - de eneste kald, der ændrer noget, og kun i Over
 - POST /api/items/skip  {"key": "episode:345"}  -> "Opgiv"
 - POST /api/wake       {} -> kig efter nye importer og start en runde nu (ønsket fil lige lagt på serveren)
 - POST /api/rush       {"movie_id": 7} | {"episode_ids": [1, 2]}
-                       -> ønsket i guiden (Fangarr Find og ønsk): forrest i køen og oversættes uden batch (fuld pris),
+                       -> ønsket i guiden (Fangarr Find og ønsk): forrest i køen (uden batch med RUSH_BATCH=false),
                           så tiden kan forudsiges. Titler uden tekst at oversætte vises IKKE før tid (Jespers regel).
 """
 
@@ -334,7 +334,8 @@ class Api:
             try:
                 if path == "/api/rush":
                     out = knap.rush(db, sonarr, radarr, bazarr, body)
-                    log.info("Guiden: %s ønsket - forrest i køen uden batch (%d lagt i kø)", out["title"], out["added"])
+                    how = "med batch" if self.cfg.rush_batch else "uden batch"
+                    log.info("Guiden: %s ønsket - forrest i køen %s (%d lagt i kø)", out["title"], how, out["added"])
                 elif path == "/api/translate":
                     if isinstance(body.get("movie_id"), int):
                         out = knap.translate_movie(db, radarr, bazarr, body["movie_id"])

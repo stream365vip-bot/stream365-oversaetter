@@ -161,6 +161,8 @@ class Config:
     # Trin B6 (19.10.2026): bid 2 og frem som én Anthropic Message Batch (halv pris). Standard fra.
     batch_api: bool = False
     batch_timeout_minutes: float = 90.0  # så længe ventes der på batchen, før den aflyses og resten oversættes direkte
+    # 6.12.2026: ønsker fra guiden bruger også batch (halv pris). False = som før: direkte til fuld pris.
+    rush_batch: bool = True
 
     max_line_chars: int = 42
     proofread_batch: int = 50

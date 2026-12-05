@@ -167,16 +167,55 @@ THINK_FIRST = (
 )
 
 
-def build_system(version: str, provider: str, context: str | None = None, glossary=None) -> str:
-    """Systeminstruksen: v3 eller v4, evt. med filmkontekst og ordliste (samme for alle bidder, så den caches)."""
+# Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
+EXTRAS = ("think", "idiom", "examples")
+# Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
+THINK_LINE = "Think the problem through before you answer."
+IDIOM_RULE = """Idiomatic Danish - critical rule
+Translate meaning, not English wording or sentence structure. First understand what the speaker actually means in \
+this scene. Then write the line the way a native Danish speaker would naturally say that same thing.
+Treat idioms, phrasal verbs, metaphors and conversational expressions as complete units of meaning, never as \
+individual words. Prefer an established Danish expression, even when its words are completely different from the \
+English ones. Never keep an English expression just because a Danish word-for-word version exists.
+For every cue, ask: "What would a Dane say in exactly this situation?" If you can hear the English sentence behind \
+the Danish line, rewrite it.
+Before you finish, compare each Danish line with the source: negations, reservations, who does what to whom, facts, \
+tone and strength must all be preserved. Shorten by rewriting, never by dropping meaning."""
+# Eksemplerne er med vilje ikke taget fra testafsnittene, så testen ikke måler udenadslære.
+IDIOM_EXAMPLES = """<examples>
+These show the principle. They are not fixed translations.
+"It's your call." Literal: "Det er dit kald." Natural: "Det bestemmer du."
+"That makes two of us." Literal: "Det gør to af os." Natural: "Det er vi to om."
+"She caught him red-handed." Literal: "Hun fangede ham rødhændet." Natural: "Hun tog ham på fersk gerning."
+"Let's call it a day." Literal: "Lad os kalde det en dag." Natural: "Lad os stoppe for i dag."
+"You have no idea what you're dealing with." Literal: "Du har ingen idé om, hvad du har med at gøre." Natural: \
+"Du aner ikke, hvad du er oppe imod."
+"I'm not buying it." Literal: "Jeg køber det ikke." Natural: "Den hopper jeg ikke på."
+</examples>"""
+
+
+def build_system(
+    version: str, provider: str, context: str | None = None, glossary=None, extras: tuple[str, ...] = ()
+) -> str:
+    """Systeminstruksen: v3 eller v4, evt. med filmkontekst og ordliste (samme for alle bidder, så den caches).
+
+    extras (kun oversaet-test --ekstra): "idiom" = reglen mod ordret oversættelse, "examples" = kontrasteksempler,
+    "think" = Anthropics tænk-linje som allersidste linje.
+    """
     parts = [SYSTEM_PROMPT_V4 if version == "v4" else SYSTEM_PROMPT]
     if version == "v4" and provider in ("deepseek", "gemini"):
         parts[0] += "\n" + THINK_FIRST
+    if "idiom" in extras:
+        parts.append(IDIOM_RULE)
+    if "examples" in extras:
+        parts.append(IDIOM_EXAMPLES)
     if context:
         parts.append(context)
     block = glossary.block() if glossary is not None else ""
     if block:
         parts.append(block)
+    if "think" in extras:
+        parts.append(THINK_LINE)
     return "\n\n".join(parts)
 
 
@@ -210,6 +249,7 @@ class Reply:
     stop: str  # "ok", "refusal", "max_tokens", "content_filter" ...
     cache_read: int = 0  # tokens læst fra prompt-cachen (10 % af inputprisen)
     cache_write: int = 0  # tokens skrevet til prompt-cachen (125 % af inputprisen)
+    thinking: bool = False  # svaret havde en tænkeblok (tænkningen er skjult, men tæller som tokens ud)
 
 
 @dataclass
@@ -225,6 +265,7 @@ class TranslateResult:
     usage: dict[str, list[int]] = field(default_factory=dict)  # model -> [ind, ud, cache-læs, cache-skriv]
     by_fallback: int = 0  # replikker oversat af fallback-modellen efter refusal
     timed_out: bool = False  # tidsgrænsen (deadline) blev nået, før alle bidder var oversat
+    thinking_calls: int = 0  # direkte kald, hvor svaret havde en tænkeblok
     batch: BatchStats | None = None  # kun med batch_api (oversaet-test --batch-api, driften BATCH_API=true)
 
 
@@ -516,6 +557,7 @@ def anthropic_reply(response) -> Reply:
     usage = getattr(response, "usage", None)
     text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), "")
     stop = getattr(response, "stop_reason", None)
+    thinking = any(getattr(b, "type", "") == "thinking" for b in getattr(response, "content", []))
     return Reply(
         text,
         _int(usage, "input_tokens"),
@@ -523,6 +565,7 @@ def anthropic_reply(response) -> Reply:
         "ok" if stop in ("end_turn", None) else str(stop),
         _int(usage, "cache_read_input_tokens"),
         _int(usage, "cache_creation_input_tokens"),
+        thinking,
     )
 
 
@@ -814,6 +857,7 @@ def translate_all(
             result.output_tokens += reply.output_tokens
             result.cache_read += reply.cache_read
             result.cache_write += reply.cache_write
+            result.thinking_calls += int(reply.thinking)
             used = result.usage.setdefault(use_model, [0, 0, 0, 0])
             used[0] += reply.input_tokens
             used[1] += reply.output_tokens
@@ -1059,6 +1103,7 @@ def run_translate_test(
     batch_timeout: float = 90,
     sleep=time.sleep,
     batch_id: str | None = None,
+    extras: tuple[str, ...] = (),
 ) -> int:
     """show_context (--vis-kontekst): filmkonteksten og ordlisten (termer og tiltaler) skrives øverst i rapporten.
 
@@ -1090,6 +1135,10 @@ def run_translate_test(
         return 2
     if prompt not in ("v3", "v4"):
         log.error("Ukendt --prompt %r - brug v3 eller v4", prompt)
+        return 2
+    unknown = [x for x in extras if x not in EXTRAS]
+    if unknown:
+        log.error("Ukendt --ekstra %s - brug %s (adskilt med komma)", ", ".join(unknown), ", ".join(EXTRAS))
         return 2
     try:
         en_cues = read_file(en_path)
@@ -1125,6 +1174,8 @@ def run_translate_test(
         switches += f", batch-api on (timeout {batch_timeout:g} min)"
     if batch_id:
         switches += f", batch-id {batch_id}"
+    if extras:
+        switches += f", ekstra {'+'.join(extras)}"
 
     started = clock()
     log.info("oversaet-test: %d replikker, %s/%s, bidder af %d, %s", len(en_cues), provider, model, batch, switches)
@@ -1151,7 +1202,7 @@ def run_translate_test(
                 hi_result.speakers,
                 hi_result.notes,
             )
-        system = build_system(prompt, provider, ctx_text, wordlist)
+        system = build_system(prompt, provider, ctx_text, wordlist, extras)
         res = translate_all(
             en,
             provider,
@@ -1247,6 +1298,7 @@ def run_translate_test(
             f"Tokens ind: {inp + cache_read + cache_write}"
             + (f" (heraf cache-læs {cache_read}, cache-skriv {cache_write})" if cache else ""),
             f"Tokens ud: {outp}",
+            *([f"Tænkning: {res.thinking_calls} af {res.calls} direkte kald havde en tænkeblok"] if extras else []),
             "Pris: " + ("pris ukendt" if cost is None else f"{cost:.4f} USD"),
             *batch_lines,
             f"Tid: {_duration(elapsed)}",

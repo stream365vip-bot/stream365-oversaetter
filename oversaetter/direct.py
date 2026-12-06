@@ -31,6 +31,8 @@ from .deadline import call_with_timeout
 from .konto import account_problem
 from .ordliste import Wordlist, merge_previous
 from .oversaet import (
+    GLOSSARY_BATCH_POLL,
+    GLOSSARY_BATCH_TIMEOUT_MINUTES,
     BatchApi,
     BatchStats,
     build_system,
@@ -433,10 +435,13 @@ class DirectTranslator:
         deadline = started + cfg.translate_timeout_minutes * 60
         spent = {"cost": 0.0}
 
-        def on_usage(model: str, inp: int, out: int, cache_read: int = 0, cache_write: int = 0) -> None:
-            cost = model_price(model, inp, out, cache_read, cache_write)
+        def on_usage(
+            model: str, inp: int, out: int, cache_read: int = 0, cache_write: int = 0, factor: float = 1.0
+        ) -> None:
+            """factor: BATCH_FACTOR for et svar fra en Message Batch (ordlisten med GLOSSARY_BATCH)."""
+            cost = model_price(model, inp, out, cache_read, cache_write, factor=factor)
             if cost is None:
-                cost = cfg.price(inp, out, cache_read, cache_write)
+                cost = factor * cfg.price(inp, out, cache_read, cache_write)
                 log.warning("Ukendt pris for %s - bruger PRICE_INPUT_PER_M/PRICE_OUTPUT_PER_M", model)
             spent["cost"] += cost
             self.budget.record(cand.key, inp + cache_read + cache_write, out, cost)
@@ -469,10 +474,13 @@ class DirectTranslator:
             log.info("Kontakter for %s: %s", cand.title, outcome.switches)
         context = self.context_for(cand) if cfg.context and self.context_for is not None else None
         wordlist = None
+        batch_api = self.batch_api(cand)
         if cfg.glossary:
             previous = merge_previous(self.glossaries_for(cand)) if self.glossaries_for is not None else None
             if previous is not None and previous.terms:
                 log.info("Ordliste: genbruger %d termer fra tidligere afsnit af serien", len(previous.terms))
+            glossary_batch = self.glossary_batch_api(cand, batch_api)
+            glossary_started = self.clock()
             wordlist = make_glossary(
                 "anthropic",
                 self.client,
@@ -486,11 +494,14 @@ class DirectTranslator:
                 hi_result.speakers,
                 hi_result.notes,
                 cfg.glossary_reuse,
+                glossary_batch,
             )
+            if glossary_batch is not None:
+                # ventetiden på ordlistens batch tæller ikke med i TRANSLATE_TIMEOUT_MINUTES
+                deadline += max(0.0, self.clock() - glossary_started)
             outcome.glossary = wordlist
             outcome.glossary_terms = len(wordlist.terms) if wordlist is not None else None
         system = build_system(cfg.prompt_version, "anthropic", context, wordlist)
-        batch_api = self.batch_api(cand)
         res = translate_all(
             en,
             "anthropic",
@@ -599,6 +610,24 @@ class DirectTranslator:
         outcome.ok = True
         outcome.cost, outcome.seconds = spent["cost"], self.clock() - started
         return outcome
+
+    def glossary_batch_api(self, cand: Candidate, batch_api: BatchApi | None) -> BatchApi | None:
+        """GLOSSARY_BATCH=true: ordliste-kaldet for et afsnit som sin egen Message Batch (halv pris).
+
+        Kun når titlen i forvejen bruger batch (batch_api), og aldrig for film - de får ordlisten direkte, så de er
+        hurtigere færdige. Batchens id gemmes ikke: efter en genstart sendes ordlisten igen.
+        """
+        if not self.cfg.glossary_batch or batch_api is None or cand.media_type != "episode":
+            return None
+        return BatchApi(
+            self.client,
+            min(self.cfg.batch_timeout_minutes, GLOSSARY_BATCH_TIMEOUT_MINUTES),
+            sleep=self.sleep,
+            clock=self.clock,
+            poll=GLOSSARY_BATCH_POLL,
+            log_every=BATCH_LOG_EVERY,
+            quiet=True,
+        )
 
     def batch_usage(self, cand: Candidate, b: BatchStats) -> float:
         """Batchens tokens til halv pris (BATCH_FACTOR) i budgettet. Returnerer prisen."""

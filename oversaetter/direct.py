@@ -388,7 +388,7 @@ class DirectTranslator:
         self.run_cmd, self.sleep, self.clock = run_cmd, sleep, clock
         self.context_for, self.glossaries_for = context_for, glossaries_for
         self.batch_ids = batch_ids
-        self.no_batch = no_batch  # ønsket i guiden: oversættes direkte (fuld pris), så tiden kan forudsiges
+        self.no_batch = no_batch  # kun med RUSH_BATCH=false: ønsket i guiden oversættes direkte (fuld pris)
 
     def batch_api(self, cand: Candidate) -> BatchApi | None:
         """BATCH_API=true: Message Batch for bid 2 og frem; en gemt batch (fra før en genstart) hentes i stedet."""

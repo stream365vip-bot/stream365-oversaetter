@@ -152,7 +152,7 @@ class Database:
     RUSH_DAYS = 7
 
     def rush_keys(self) -> set[str]:
-        """Titler ønsket i guiden inden for de seneste RUSH_DAYS dage (forrest i køen, oversættes uden batch)."""
+        """Titler ønsket i guiden inden for de seneste RUSH_DAYS dage (forrest i køen)."""
         since = (now() - timedelta(days=self.RUSH_DAYS)).isoformat(timespec="seconds")
         try:
             return {r[0] for r in self.conn.execute("SELECT key FROM rush WHERE added_at >= ?", (since,))}

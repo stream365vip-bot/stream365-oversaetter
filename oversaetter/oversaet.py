@@ -43,6 +43,9 @@ BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
 }
 PROVIDER_NAMES = {"anthropic": "Anthropic", "deepseek": "DeepSeek", "gemini": "Gemini"}
+GLOSSARY_BATCH_TIMEOUT_MINUTES = 30  # så længe ventes der på ordlistens batch, før den aflyses og kaldes direkte
+GLOSSARY_BATCH_POLL = 15  # sekunder mellem opslag på ordlistens batch
+GLOSSARY_BATCH_ID = "ordliste"
 CONTEXT_BEFORE = 5
 CONTEXT_AFTER = 3
 GLOSSARY_SIZE = 30
@@ -776,17 +779,34 @@ def make_glossary(
     speakers: list[str] | None = None,
     notes: list[str] | None = None,
     reuse: bool = False,
+    batch_api: BatchApi | None = None,
 ) -> ordliste.Wordlist | None:
     """Ordlisten pr. film med ét kald til samme model som oversættelsen. None (med en WARNING) ved fejl.
 
     speakers/notes: talernavne fra en HI-kilde (trin B4), så tiltalen (address) bliver bedre.
     reuse (GLOSSARY_REUSE): har serien en ordliste, bedes der kun om det nye - og slet ikke, uden nye navne.
+    batch_api (GLOSSARY_BATCH, kun Anthropic): kaldet sendes som en Message Batch med ét kald (halv pris). Giver
+        batchen intet svar (fejl, timeout), kaldes der direkte bagefter. on_usage får så BATCH_FACTOR som 6. værdi.
     """
 
     blocked: list[AccountBlocked] = []
+    batch = {"used": False, "seconds": 0.0}
 
     def ask(system: str, user: str, schema: dict) -> Reply:
         try:
+            if batch_api is not None and provider == "anthropic":
+                log.info("Ordliste: kaldet sendes som batch til halv pris")
+                params = anthropic_params(model, effort, system, user, schema)
+                outcome = batch_api.run([{"custom_id": GLOSSARY_BATCH_ID, "params": params}])
+                batch["seconds"] += outcome.seconds
+                reply = outcome.replies.get(GLOSSARY_BATCH_ID)
+                if reply is not None:
+                    batch["used"] = True
+                    return reply
+                log.warning(
+                    "Ordliste: batchen gav intet svar (%s) - kalder direkte",
+                    outcome.problems.get(GLOSSARY_BATCH_ID, "intet svar"),
+                )
             return call_with_timeout(ask_model, timeout, provider, client, model, effort, system, user, schema)
         except Exception as e:
             problem = account_problem(e)
@@ -795,14 +815,19 @@ def make_glossary(
             raise
 
     def usage(inp: int, out: int) -> None:
-        if on_usage is not None:
+        if on_usage is None:
+            return
+        if batch["used"]:
+            on_usage(model, inp, out, 0, 0, BATCH_FACTOR)
+        else:
             on_usage(model, inp, out, 0, 0)
 
     wl = ordliste.build(ask, en, context, previous, usage, speakers, notes, find_names(en) if reuse else None)
     if blocked:  # trin B8: kontoen er afvist - stop titlen i stedet for at oversætte uden ordliste
         raise blocked[0]
     if wl is not None:
-        wl.cost = model_price(model, wl.input_tokens, wl.output_tokens)
+        wl.batched, wl.waited = batch["used"], batch["seconds"]
+        wl.cost = model_price(model, wl.input_tokens, wl.output_tokens, factor=BATCH_FACTOR if wl.batched else 1.0)
     return wl
 
 
@@ -1238,6 +1263,17 @@ def run_translate_test(
                 None,
                 hi_result.speakers,
                 hi_result.notes,
+                batch_api=(
+                    BatchApi(
+                        client,
+                        min(batch_timeout, GLOSSARY_BATCH_TIMEOUT_MINUTES),
+                        sleep=sleep,
+                        clock=clock,
+                        poll=GLOSSARY_BATCH_POLL,
+                    )
+                    if batch_api and not batch_id and cfg.glossary_batch and provider == "anthropic"
+                    else None
+                ),
             )
         system = build_system(prompt, provider, ctx_text, wordlist, extras)
         res = translate_all(
@@ -1282,9 +1318,12 @@ def run_translate_test(
     counts = Counter(f for fl in fix.values() for f in fl)
     info_counts = Counter(f for fl in flags.values() for f in fl if f in INFO_FLAGS)
     inp, outp = res.input_tokens, res.output_tokens
+    cost = model_price(model, inp, outp, res.cache_read, res.cache_write)
+    glossary_batched = wordlist is not None and wordlist.batched
     if wordlist is not None:
         inp, outp = inp + wordlist.input_tokens, outp + wordlist.output_tokens
-    cost = model_price(model, inp, outp, res.cache_read, res.cache_write)
+        if not glossary_batched:  # en ordliste fra en batch står på sin egen linje, ikke under "Pris direkte"
+            cost = None if cost is None or wordlist.cost is None else cost + wordlist.cost
     bs = res.batch
     batch_lines = []
     if bs is not None:
@@ -1304,6 +1343,8 @@ def run_translate_test(
             + (" - allerede betalt i den hentede batch" if bs.reused else ""),
             "Pris direkte: " + ("pris ukendt" if direct_cost is None else f"{direct_cost:.4f} USD"),
         ]
+    if glossary_batched:
+        cost = None if cost is None or wordlist.cost is None else cost + wordlist.cost
     cache_read = res.cache_read + (bs.cache_read if bs else 0)
     cache_write = res.cache_write + (bs.cache_write if bs else 0)
     examples = [f"  #{p + 1} {', '.join(fl)}: {da_cues[p].text.replace(chr(10), ' / ')}" for p, fl in fix.items()]
@@ -1313,6 +1354,8 @@ def run_translate_test(
         glossary_line = "Ordliste: kunne ikke laves (se loggen)"
     else:
         price = "pris ukendt" if wordlist.cost is None else f"{wordlist.cost:.4f} USD"
+        if glossary_batched:
+            price += f" (i batch til halv pris, ventetid {_duration(wordlist.waited)})"
         glossary_line = f"Ordliste: {len(wordlist.terms)} termer, {len(wordlist.address)} tiltaler, {price}"
     report = "\n".join(
         [

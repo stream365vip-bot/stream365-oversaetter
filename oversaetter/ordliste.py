@@ -95,6 +95,8 @@ class Wordlist:
     cost: float | None = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    batched: bool = False  # GLOSSARY_BATCH: svaret kom fra en Message Batch (halv pris)
+    waited: float = 0.0  # sekunder ventet på batchen (også når den ikke gav et svar)
 
     def to_json(self) -> str:
         return json.dumps({"terms": self.terms, "address": self.address, "tone": self.tone}, ensure_ascii=False)

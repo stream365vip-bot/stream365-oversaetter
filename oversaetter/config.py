@@ -168,6 +168,9 @@ class Config:
     # 6.12.2026: har serien en ordliste, bedes modellen kun om det nye i afsnittet - og slet ikke, når afsnittet
     # ikke har nye navne. False = som før: hele ordlisten laves forfra for hvert afsnit.
     glossary_reuse: bool = True
+    # 6.12.2026: ordliste-kaldet for afsnit sendes som en Message Batch (halv pris, nogle minutters ventetid).
+    # Kun når titlen i forvejen bruger batch (BATCH_API). Film får altid ordlisten direkte. False = altid direkte.
+    glossary_batch: bool = True
 
     max_line_chars: int = 42
     proofread_batch: int = 50

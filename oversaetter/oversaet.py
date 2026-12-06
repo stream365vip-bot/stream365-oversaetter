@@ -77,8 +77,9 @@ til at vente"). Never move words to another number, and never merge or split num
 "beast" -> "uhyre" (never "bestie") "either way" -> "uanset hvad"
 14. Be consistent: use the same Danish word for a name or recurring term every time. "glossary" shows how names \
 and recurring terms were translated earlier in this file: follow it.
-15. "context_before" (the previous cues with their finished Danish translation) and "context_after" (the next \
-cues) are only for understanding. Never translate, repeat or return them. Reply with JSON only, no notes.
+15. "context_before" (the previous cues, with their finished Danish translation when there is one) and \
+"context_after" (the next cues) are only for understanding. Never translate, repeat or return them. \
+Reply with JSON only, no notes.
 
 Format: keep formatting tags such as <i>...</i>. Keep the line breaks of the source and write a line break as \
 \\n (at most 2 lines, at most 40 characters per line). Reply ONLY with JSON of the form \
@@ -148,8 +149,9 @@ glossary says otherwise. "Shit." or "Oh, shit." as a cue on its own -> "Pis." / 
 given) exactly and use its "address" (du/De) between the same characters through the whole film. "glossary" in the \
 request shows how names and recurring terms were translated earlier in this file: follow it. Wrong: "Store Mike" \
 in one cue and "Big Mike" in the next. Right: the same every time.
-17. "context_before" (the previous cues with their finished Danish translation) and "context_after" (the next \
-cues) are only for understanding. Never translate, repeat or return them. Reply with JSON only, no notes.
+17. "context_before" (the previous cues, with their finished Danish translation when there is one) and \
+"context_after" (the next cues) are only for understanding. Never translate, repeat or return them. \
+Reply with JSON only, no notes.
 Et navn i [klammer] foran en linje fortæller, hvem der taler. Brug det til du/I, han/hun og tiltale. Skriv aldrig \
 navnet eller klammerne i den danske tekst.
 Når den engelske replik har streger ("- "), skal alle danske linjer i replikken starte med "- ".
@@ -697,18 +699,45 @@ class Glossary:
     def __init__(self, en: list[str]):
         names = find_names(en)
         counts = Counter(_norm(t) for t in en)
+        self.names = [{w for w, _ in _words(t) if w in names} for t in en]  # navnene i hver replik
+        self.norms = [_norm(t) for t in en]
         self.useful = [
-            any(w in names for w, _ in _words(t)) or (counts[_norm(t)] >= 2 and 0 < len(_norm(t).split()) <= 6)
-            for t in en
+            bool(self.names[p]) or (counts[self.norms[p]] >= 2 and 0 < len(self.norms[p].split()) <= 6)
+            for p in range(len(en))
         ]
 
-    def pairs(self, en: list[str], da: list[str | None], before: int, skip_from: int, fallback: set[int]) -> list:
-        out = []
+    def pairs(
+        self,
+        en: list[str],
+        da: list[str | None],
+        before: int,
+        skip_from: int,
+        fallback: set[int],
+        upto: int | None = None,
+    ) -> list:
+        """De seneste nyttige par før replik `before`.
+
+        upto (6.12.2026): bidden er replik before..upto-1, og kun par, der har noget med den at gøre, tages med:
+        et navn til fælles med biddens replikker, eller præcis samme replik som en af dem. Hver replik kun én
+        gang (den seneste oversættelse). Uden upto: alle nyttige par, som før.
+        """
+        wanted_names: set[str] | None = None
+        wanted_norms: set[str] = set()
+        if upto is not None:
+            wanted_names = set().union(*self.names[before:upto]) if upto > before else set()
+            wanted_norms = set(self.norms[before:upto])
+        out, seen = [], set()
         for pos in range(before - 1, -1, -1):
             if len(out) >= GLOSSARY_SIZE:
                 break
             if pos >= skip_from or pos in fallback or da[pos] is None or not self.useful[pos]:
                 continue
+            if wanted_names is not None:
+                if not (self.names[pos] & wanted_names or self.norms[pos] in wanted_norms):
+                    continue
+                if self.norms[pos] in seen:
+                    continue
+                seen.add(self.norms[pos])
             out.append({"en": en[pos], "da": da[pos]})
         return out[::-1]
 
@@ -721,7 +750,8 @@ def build_user(
     en = notes or en
     payload = {
         "glossary": glossary,
-        "context_before": [{"i": p + 1, "en": en[p], "da": da[p]} for p in before if da[p] is not None],
+        # 6.12.2026: også uden færdig dansk tekst (batch og parallelle bidder) - så halve sætninger kan forstås
+        "context_before": [{"i": p + 1, "en": en[p]} | ({"da": da[p]} if da[p] is not None else {}) for p in before],
         "lines": [{"i": p + 1, "en": en[p]} for p in range(start, end)],
         "context_after": [{"i": p + 1, "en": en[p]} for p in range(end, min(len(en), end + CONTEXT_AFTER))],
     }
@@ -745,10 +775,12 @@ def make_glossary(
     on_usage=None,
     speakers: list[str] | None = None,
     notes: list[str] | None = None,
+    reuse: bool = False,
 ) -> ordliste.Wordlist | None:
     """Ordlisten pr. film med ét kald til samme model som oversættelsen. None (med en WARNING) ved fejl.
 
     speakers/notes: talernavne fra en HI-kilde (trin B4), så tiltalen (address) bliver bedre.
+    reuse (GLOSSARY_REUSE): har serien en ordliste, bedes der kun om det nye - og slet ikke, uden nye navne.
     """
 
     blocked: list[AccountBlocked] = []
@@ -766,7 +798,7 @@ def make_glossary(
         if on_usage is not None:
             on_usage(model, inp, out, 0, 0)
 
-    wl = ordliste.build(ask, en, context, previous, usage, speakers, notes)
+    wl = ordliste.build(ask, en, context, previous, usage, speakers, notes, find_names(en) if reuse else None)
     if blocked:  # trin B8: kontoen er afvist - stop titlen i stedet for at oversætte uden ordliste
         raise blocked[0]
     if wl is not None:
@@ -842,7 +874,7 @@ def translate_all(
             result.timed_out = True
             return {}, ["tidsgrænsen for hele filen er nået"], False
         with lock:
-            pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback)
+            pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
             user = build_user(en, da, start, end, pairs, notes)
             result.calls += 1
         try:
@@ -1007,7 +1039,7 @@ def translate_all(
         requests = []
         for k, start in rest:
             end = min(n, start + size)
-            pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback)
+            pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
             user = build_user(en, da, start, end, pairs, notes)
             requests.append({"custom_id": str(k), "params": anthropic_params(model, effort, system, user, None, cache)})
         stats.sent = len(requests)

@@ -257,6 +257,8 @@ def test_context_is_sent(provider):
     en[1] = "Hello, JD."
     en[3] = "Let's go."
     en[5] = "Let's go."
+    en[10] = "Where is JD?"
+    en[11] = "Let's go."
     fake = FakeProvider(provider, translations)
     translate_all(en, provider, fake, "model-x", None, 10, 60.0)
     first, second = fake.payload(0), fake.payload(1)
@@ -266,8 +268,23 @@ def test_context_is_sent(provider):
     # de 5 foregående engelske replikker med deres færdige danske oversættelse
     assert second["context_before"] == [{"i": i, "en": en[i - 1], "da": f"Dansk {i}"} for i in range(6, 11)]
     assert second["context_after"] == []
-    # navne og faste udtryk fra før konteksten
+    # navne og faste udtryk fra før konteksten - kun dem, der går igen i bidden (6.12.2026)
     assert second["glossary"] == [{"en": "Hello, JD.", "da": "Dansk 2"}, {"en": "Let's go.", "da": "Dansk 4"}]
+
+
+def test_glossary_pairs_only_when_relevant_for_the_batch():
+    en = english(22)
+    en[1] = "Hello, JD."  # navn, som ikke nævnes i bid 2 eller 3
+    en[2] = "Ask Mona."  # navn, som nævnes i bid 3
+    en[3] = "Let's go."  # gentaget replik, som går igen i bid 3
+    en[4] = "Let's go."
+    en[20] = "Mona is here."
+    en[21] = "Let's go."
+    fake = FakeProvider("anthropic", translations)
+    translate_all(en, "anthropic", fake, "model-x", None, 10, 60.0)
+    assert fake.payload(1)["glossary"] == []
+    # hver replik kun én gang (den seneste oversættelse)
+    assert fake.payload(2)["glossary"] == [{"en": "Ask Mona.", "da": "Dansk 3"}, {"en": "Let's go.", "da": "Dansk 5"}]
 
 
 def test_context_for_second_half_has_danish_from_first_half():

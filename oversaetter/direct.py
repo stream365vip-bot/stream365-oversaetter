@@ -485,6 +485,7 @@ class DirectTranslator:
                 on_usage,
                 hi_result.speakers,
                 hi_result.notes,
+                cfg.glossary_reuse,
             )
             outcome.glossary = wordlist
             outcome.glossary_terms = len(wordlist.terms) if wordlist is not None else None

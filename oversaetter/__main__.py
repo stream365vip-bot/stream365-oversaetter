@@ -174,7 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--out", required=True, help="ny dansk fil der skal skrives")
     o.add_argument("--provider", required=True, choices=PROVIDERS)
     o.add_argument("--model", required=True, help="fx claude-sonnet-5-5, deepseek-v4-pro, gemini-3.8-flash")
-    o.add_argument("--effort", choices=("low", "medium", "high"), help="ikke for deepseek")
+    o.add_argument(
+        "--effort",
+        choices=("none", "minimal", "low", "medium", "high"),
+        help="ikke for deepseek; none/minimal = mindst mulig tænkning (kun Gemini, og kun hvis modellen tillader det)",
+    )
     o.add_argument("--batch", type=int, default=50, help="replikker pr. bid (standard 50)")
     o.add_argument("--prompt", choices=("v3", "v4"), default="v3", help="instruksen (standard v3)")
     o.add_argument("--context", choices=("on", "off"), default="off", help="filmkontekst fra TMDB (kræver --tmdb-id)")

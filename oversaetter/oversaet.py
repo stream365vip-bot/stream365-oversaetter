@@ -250,6 +250,7 @@ class Reply:
     cache_read: int = 0  # tokens læst fra prompt-cachen (10 % af inputprisen)
     cache_write: int = 0  # tokens skrevet til prompt-cachen (125 % af inputprisen)
     thinking: bool = False  # svaret havde en tænkeblok (tænkningen er skjult, men tæller som tokens ud)
+    think_tokens: int = 0  # tænke-tokens, når udbyderen oplyser dem (Gemini/OpenAI-formatet); er talt med i output
 
 
 @dataclass
@@ -266,6 +267,7 @@ class TranslateResult:
     by_fallback: int = 0  # replikker oversat af fallback-modellen efter refusal
     timed_out: bool = False  # tidsgrænsen (deadline) blev nået, før alle bidder var oversat
     thinking_calls: int = 0  # direkte kald, hvor svaret havde en tænkeblok
+    think_tokens: int = 0  # tænke-tokens i alt (kun udbydere, der oplyser dem)
     batch: BatchStats | None = None  # kun med batch_api (oversaet-test --batch-api, driften BATCH_API=true)
 
 
@@ -594,12 +596,14 @@ def ask_model(
         **kwargs,
     )
     usage = getattr(response, "usage", None)
-    inp, out = _int(usage, "prompt_tokens"), _int(usage, "completion_tokens")
-    out = max(out, _int(usage, "total_tokens") - inp)  # tænke-tokens tælles ikke altid med i completion_tokens
+    inp, visible = _int(usage, "prompt_tokens"), _int(usage, "completion_tokens")
+    out = max(visible, _int(usage, "total_tokens") - inp)  # tænke-tokens tælles ikke altid med i completion_tokens
+    # Tænke-tokens: udbyderens eget tal, ellers forskellen mellem alt output og det synlige svar.
+    think = _int(getattr(usage, "completion_tokens_details", None), "reasoning_tokens") or max(0, out - visible)
     choice = response.choices[0]
     finish = getattr(choice, "finish_reason", None)
     text = getattr(choice.message, "content", None) or ""
-    return Reply(text, inp, out, "ok" if finish in ("stop", None) else str(finish))
+    return Reply(text, inp, out, "ok" if finish in ("stop", None) else str(finish), think_tokens=think)
 
 
 # --- svar og kontekst ----------------------------------------------------------------------------------
@@ -858,6 +862,7 @@ def translate_all(
             result.cache_read += reply.cache_read
             result.cache_write += reply.cache_write
             result.thinking_calls += int(reply.thinking)
+            result.think_tokens += reply.think_tokens
             used = result.usage.setdefault(use_model, [0, 0, 0, 0])
             used[0] += reply.input_tokens
             used[1] += reply.output_tokens
@@ -1299,6 +1304,7 @@ def run_translate_test(
             + (f" (heraf cache-læs {cache_read}, cache-skriv {cache_write})" if cache else ""),
             f"Tokens ud: {outp}",
             *([f"Tænkning: {res.thinking_calls} af {res.calls} direkte kald havde en tænkeblok"] if extras else []),
+            *([f"Tænke-tokens: {res.think_tokens} af {outp} tokens ud"] if provider != "anthropic" else []),
             "Pris: " + ("pris ukendt" if cost is None else f"{cost:.4f} USD"),
             *batch_lines,
             f"Tid: {_duration(elapsed)}",

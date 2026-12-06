@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument(
         "--ekstra",
         default="",
-        help="forsøg med Sonnet, adskilt med komma: think (tænk-linjen), idiom (regel mod ordret), examples",
+        help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen)",
     )
     g = sub.add_parser("glem", help="slet en films række i databasen, så den behandles forfra")
     g.add_argument("what", help='titel, TMDB-id eller nøgle, fx "Idiots", 12345 eller movie:12')

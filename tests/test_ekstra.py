@@ -115,3 +115,24 @@ def test_effort_none_is_sent_to_gemini_and_the_report_shows_thinking_tokens(tmp_
     fake = FakeProvider("gemini", answer)
     assert run_translate_test(cfg(), en, str(tmp_path / "ud.srt"), "gemini", "m", client=fake, effort="none") == 0
     assert "Tænke-tokens: 0 af" in capsys.readouterr().out
+
+
+def test_nothink_drops_the_think_first_line_for_gemini_only():
+    from oversaetter.oversaet import THINK_FIRST
+
+    assert THINK_FIRST in build_system("v4", "gemini")
+    assert THINK_FIRST not in build_system("v4", "gemini", extras=("nothink",))
+    assert build_system("v4", "gemini", extras=("nothink",)) == SYSTEM_PROMPT_V4
+    assert build_system("v4", "anthropic", extras=("nothink",)) == SYSTEM_PROMPT_V4
+
+
+def test_nothink_reaches_gemini_in_the_test_mode(tmp_path, capsys):
+    from oversaetter.oversaet import THINK_FIRST
+
+    en = write_en(tmp_path)
+    fake = FakeProvider("gemini", answer)
+    out = str(tmp_path / "ud.srt")
+    assert run_translate_test(cfg(), en, out, "gemini", "m", client=fake, prompt="v4", extras=("nothink",)) == 0
+    assert THINK_FIRST not in json.dumps(fake.requests[0], ensure_ascii=False, default=str)
+    report = capsys.readouterr().out
+    assert "ekstra nothink" in report and "Tænke-tokens:" in report and "tænkeblok" not in report

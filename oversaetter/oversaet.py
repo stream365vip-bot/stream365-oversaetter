@@ -168,7 +168,7 @@ THINK_FIRST = (
 
 
 # Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
-EXTRAS = ("think", "idiom", "examples")
+EXTRAS = ("think", "idiom", "examples", "nothink")
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
 IDIOM_RULE = """Idiomatic Danish - critical rule
@@ -200,10 +200,10 @@ def build_system(
     """Systeminstruksen: v3 eller v4, evt. med filmkontekst og ordliste (samme for alle bidder, så den caches).
 
     extras (kun oversaet-test --ekstra): "idiom" = reglen mod ordret oversættelse, "examples" = kontrasteksempler,
-    "think" = Anthropics tænk-linje som allersidste linje.
+    "think" = Anthropics tænk-linje som allersidste linje, "nothink" = uden THINK_FIRST til Gemini/DeepSeek.
     """
     parts = [SYSTEM_PROMPT_V4 if version == "v4" else SYSTEM_PROMPT]
-    if version == "v4" and provider in ("deepseek", "gemini"):
+    if version == "v4" and provider in ("deepseek", "gemini") and "nothink" not in extras:
         parts[0] += "\n" + THINK_FIRST
     if "idiom" in extras:
         parts.append(IDIOM_RULE)
@@ -1303,7 +1303,11 @@ def run_translate_test(
             f"Tokens ind: {inp + cache_read + cache_write}"
             + (f" (heraf cache-læs {cache_read}, cache-skriv {cache_write})" if cache else ""),
             f"Tokens ud: {outp}",
-            *([f"Tænkning: {res.thinking_calls} af {res.calls} direkte kald havde en tænkeblok"] if extras else []),
+            *(
+                [f"Tænkning: {res.thinking_calls} af {res.calls} direkte kald havde en tænkeblok"]
+                if extras and provider == "anthropic"
+                else []
+            ),
             *([f"Tænke-tokens: {res.think_tokens} af {outp} tokens ud"] if provider != "anthropic" else []),
             "Pris: " + ("pris ukendt" if cost is None else f"{cost:.4f} USD"),
             *batch_lines,

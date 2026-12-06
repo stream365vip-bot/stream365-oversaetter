@@ -12,7 +12,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from .checks import SWEARS_AND_EXCLAMATIONS
+from .checks import SWEARS_AND_EXCLAMATIONS, TITLES
 
 log = logging.getLogger("oversaetter")
 
@@ -71,6 +71,20 @@ formal: royalty, servants to masters, period drama).
 If "previous_glossary" is given (earlier episodes of the same series), keep its translations unchanged.
 Reply ONLY with JSON {{"terms":[{{"en":"..","da":"..","note":".."}}],"address":[{{"who":"..","to":"..",\
 "form":"du"}}],"tone":".."}}."""
+
+# GLOSSARY_REUSE (6.12.2026): senere afsnit af en serie, der allerede har en ordliste. Lægges efter PROMPT.
+UPDATE_RULE = """This is a later episode of a series that already has a glossary ("previous_glossary"). The \
+translators keep using previous_glossary unchanged, so return ONLY what is new in this episode: "terms" and \
+"address" pairs that are not in previous_glossary (new names, nicknames, places, organisations, recurring \
+expressions and slang). Never repeat or change an entry from previous_glossary. If nothing is new, return empty \
+lists. "tone" may be an empty string."""
+MAX_NEW_NAMES = 60  # så mange nye navne nævnes højst som hjælp i kaldet
+# Ord med stort, som ikke er navne, der skal i en ordliste: ugedage, måneder og helligdage.
+CALENDAR = {
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+    "december", "christmas", "easter", "thanksgiving", "halloween",
+}  # fmt: skip
 
 
 @dataclass
@@ -160,6 +174,28 @@ def merge_previous(previous: list[str]) -> Wordlist:
     return out
 
 
+def new_names(names: set[str], previous: Wordlist) -> list[str]:
+    """Navne i afsnittet, som ikke står i seriens ordliste (hverken i engelsk eller dansk form eller som tiltale)."""
+    known: set[str] = set()
+    for t in previous.terms:
+        known.update(w.lower() for w in re.findall(r"[\w']+", f"{t['en']} {t['da']}"))
+    for a in previous.address:
+        known.update(w.lower() for w in re.findall(r"[\w']+", f"{a['who']} {a['to']}"))
+    out: set[str] = set()
+    for name in names:
+        base = re.sub(r"['’]s?$", "", name)  # ejefald: "Whiterose's" og "Jacobs'" er de samme navne
+        low = base.lower()
+        if not base or "'" in base or "’" in base:  # "I'd", "I've", "'cause" er ikke navne
+            continue
+        if base.isupper() or low in TITLES:  # forkortelser (FBI, CEO) og titler står uændret
+            continue
+        if low in CALENDAR or (low.endswith("s") and low[:-1] in CALENDAR):
+            continue
+        if low not in known:
+            out.add(base)
+    return sorted(out)
+
+
 def english_text(en: list[str]) -> str:
     """Hele den engelske tekst (én replik pr. linje), højst MAX_INPUT_TOKENS - ellers de første 2/3."""
     lines = [" / ".join(x.strip() for x in t.split("\n") if x.strip()) for t in en]
@@ -181,15 +217,33 @@ def build(
     on_usage=None,
     speakers: list[str] | None = None,
     notes: list[str] | None = None,
+    names: set[str] | None = None,
 ) -> Wordlist | None:
     """Lav ordlisten med ét kald. ask(system, user, schema) -> Reply. Returnerer None (med en WARNING) ved fejl.
 
     speakers: talernavne fra en HI-kilde (trin B4); gives med sammen med rollelisten i konteksten. notes: de engelske
     replikker med talernavnet som note ("[Rick] Let's go."), så modellen kan se, hvem der taler til hvem.
+
+    names (GLOSSARY_REUSE, 6.12.2026): navnene i afsnittet (oversaet.find_names). Har serien allerede en ordliste,
+    laves der intet kald, når afsnittet ikke har nye navne, og ellers bedes modellen kun om det nye. None = som
+    før: hele ordlisten laves forfra for hvert afsnit.
     """
+    update = names is not None and previous is not None and bool(previous.terms)
+    fresh: list[str] = []
+    if update:
+        fresh = new_names(names, previous)
+        if not fresh:
+            log.info(
+                "Ordliste: ingen nye navne i afsnittet - genbruger seriens %d termer og %d tiltaler uden nyt kald",
+                len(previous.terms),
+                len(previous.address),
+            )
+            return Wordlist(terms=list(previous.terms), address=list(previous.address), tone=previous.tone)
     parts = [context] if context else []
     if previous is not None and (previous.terms or previous.address):
         parts.append("previous_glossary (earlier episodes of this series):\n" + previous.to_json())
+    if fresh:
+        parts.append("Names in this episode that are not in previous_glossary: " + ", ".join(fresh[:MAX_NEW_NAMES]))
     if speakers:
         parts.append('Speakers named in the subtitles (use them with the cast for "address"): ' + ", ".join(speakers))
         parts.append("English subtitles (one cue per line, [Name] = who speaks):\n" + english_text(notes or en))
@@ -197,7 +251,7 @@ def build(
         parts.append("English subtitles (one cue per line):\n" + english_text(en))
     user = "\n\n".join(parts)
     try:
-        reply = ask(PROMPT, user, SCHEMA)
+        reply = ask(PROMPT + "\n\n" + UPDATE_RULE if update else PROMPT, user, SCHEMA)
     except Exception as e:  # timeout, netværk, API-fejl
         log.warning("Ordlisten kunne ikke laves (%s: %s) - oversætter uden ordliste", type(e).__name__, str(e)[:200])
         return None
@@ -212,6 +266,13 @@ def build(
         log.warning("Ugyldigt svar på ordlisten (%s) - oversætter uden ordliste", e)
         return None
     wl.input_tokens, wl.output_tokens = reply.input_tokens, reply.output_tokens
+    if update:
+        log.info(
+            "Ordliste: %d nye navne i afsnittet - %d nye termer og %d nye tiltaler lægges til seriens",
+            len(fresh),
+            len(wl.terms),
+            len(wl.address),
+        )
     if previous is not None:
         known = {t["en"].lower() for t in wl.terms}
         for t in previous.terms:

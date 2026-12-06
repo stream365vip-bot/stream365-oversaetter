@@ -34,6 +34,8 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
 # Prompt-cache (Anthropic): cache-læsning koster 10 % og cache-skrivning 125 % af inputprisen.
 CACHE_READ_FACTOR = 0.1
 CACHE_WRITE_FACTOR = 1.25
+# Opus 5.5 og Sonnet 5.5: cache-læsning koster 5 % (0,20 og 0,10 USD pr. mio., Anthropics prisliste 6.12.2026).
+CACHE_READ_FACTORS: dict[str, float] = {"claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05}
 # Message Batches (Anthropic): 50 % af prisen på alle tokens, også prompt-cachens (--batch-api og BATCH_API=true).
 BATCH_FACTOR = 0.5
 
@@ -57,7 +59,7 @@ def model_price(
     inp = prices[0] / 1_000_000
     return factor * (
         input_tokens * inp
-        + cache_read * inp * CACHE_READ_FACTOR
+        + cache_read * inp * CACHE_READ_FACTORS.get(model, CACHE_READ_FACTOR)
         + cache_write * inp * CACHE_WRITE_FACTOR
         + output_tokens * prices[1] / 1_000_000
     )
@@ -163,6 +165,9 @@ class Config:
     batch_timeout_minutes: float = 90.0  # så længe ventes der på batchen, før den aflyses og resten oversættes direkte
     # 6.12.2026: ønsker fra guiden bruger også batch (halv pris). False = som før: direkte til fuld pris.
     rush_batch: bool = True
+    # 6.12.2026: har serien en ordliste, bedes modellen kun om det nye i afsnittet - og slet ikke, når afsnittet
+    # ikke har nye navne. False = som før: hele ordlisten laves forfra for hvert afsnit.
+    glossary_reuse: bool = True
 
     max_line_chars: int = 42
     proofread_batch: int = 50

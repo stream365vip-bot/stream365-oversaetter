@@ -264,11 +264,11 @@ def arr(tmp_path):
     return FakeArr(str(tmp_path / "Media"))
 
 
-def episode(arr, ep_id):
+def episode(arr, ep_id, first="Big Mike is here."):
     video = arr.add_episode(ep_id, 50, 500, {"days": 2}, [], tags=[7])
     en_path = os.path.splitext(video)[0] + ".en.srt"
     with open(en_path, "w", encoding="utf-8") as f:
-        f.write(srt(("00:00:10,000", "00:00:12,000", "Big Mike is here."), ("00:00:13,000", "00:00:15,000", "Run.")))
+        f.write(srt(("00:00:10,000", "00:00:12,000", first), ("00:00:13,000", "00:00:15,000", "Run.")))
     arr.episodes[ep_id]["subtitles"] = [en_sub(en_path)]
     return video
 
@@ -281,17 +281,43 @@ def test_series_glossary_is_saved_and_reused(arr, tmp_path):
     row = db.get("episode:5")
     assert row["status"] == "faerdig" and row["series_id"] == 50
     assert json.loads(row["glossary"])["terms"][0] == {"en": "Big Mike", "da": "Store Mike", "note": "øgenavn"}
-    # Næste afsnit i samme serie får den gemte ordliste med
+    # Næste afsnit i samme serie har ingen nye navne: seriens ordliste genbruges uden nyt kald (GLOSSARY_REUSE)
+    calls = len(claude.of("ordliste"))
+    episode(arr, 6)
+    r.run_once()
+    assert len(claude.of("ordliste")) == calls
+    saved = json.loads(db.get("episode:6")["glossary"])
+    assert [t["en"] for t in saved["terms"]] == ["Big Mike", "Tom", "the Hollow"]
+    assert '"Big Mike" -> "Store Mike"' in claude.of("oversæt")[-1]["system"][0]["text"]
+    # Et afsnit med et nyt navn: ét kald, der kun beder om det nye, og seriens termer lægges til bagefter
+    episode(arr, 7, "Big Mike is here with Zelda.")
+    claude.glossary = {"terms": [{"en": "Zelda", "da": "Zelda", "note": "name, keep"}], "address": [], "tone": ""}
+    r.run_once()
+    call = claude.of("ordliste")[-1]
+    assert len(claude.of("ordliste")) == calls + 1
+    assert "return ONLY what is new" in call["system"]
+    user = call["messages"][0]["content"]
+    assert "previous_glossary" in user and "Store Mike" in user
+    assert "Names in this episode that are not in previous_glossary: Zelda" in user
+    saved = json.loads(db.get("episode:7")["glossary"])
+    assert [t["en"] for t in saved["terms"]] == ["Zelda", "Big Mike", "Tom", "the Hollow"]
+    # Ordlistekaldet tæller med i budgettet
+    assert db.conn.execute("SELECT COUNT(*) FROM spend WHERE item_key = 'episode:7'").fetchone()[0] >= 2
+
+
+def test_glossary_reuse_off_makes_the_whole_glossary_again(arr, tmp_path):
+    episode(arr, 5)
+    claude = SmartClaude()
+    r, db = direct_runner(arr, tmp_path, claude=claude, glossary=True, glossary_reuse=False)
+    r.run_once()
     episode(arr, 6)
     claude.glossary = {"terms": [{"en": "Run", "da": "Løb", "note": ""}], "address": [], "tone": ""}
     r.run_once()
-    second = claude.of("ordliste")[-1]["messages"][0]["content"]
-    assert "previous_glossary" in second and "Store Mike" in second
+    call = claude.of("ordliste")[-1]
+    assert len(claude.of("ordliste")) == 2 and "return ONLY what is new" not in call["system"]
+    assert "previous_glossary" in call["messages"][0]["content"]
     saved = json.loads(db.get("episode:6")["glossary"])
     assert [t["en"] for t in saved["terms"]] == ["Run", "Big Mike", "Tom", "the Hollow"]
-    assert '"Big Mike" -> "Store Mike"' in claude.of("oversæt")[-1]["system"][0]["text"]
-    # Ordlistekaldet tæller med i budgettet
-    assert db.conn.execute("SELECT COUNT(*) FROM spend WHERE item_key = 'episode:6'").fetchone()[0] >= 2
 
 
 def test_drift_with_context_on_and_failing_tmdb_still_translates(arr, tmp_path, caplog):
@@ -651,7 +677,9 @@ def test_parallel_omits_unfinished_danish_context():
 
     res = translate_all(english(20), "anthropic", FakeProvider("anthropic", answer), "m", None, 10, 60.0, parallel=2)
     second = next(p for p in seen if p["lines"][0]["i"] == 11)
-    assert second["context_before"] == []  # de danske linjer var ikke færdige endnu
+    # de danske linjer var ikke færdige endnu: de foregående replikker sendes på engelsk alene (6.12.2026)
+    assert [x["i"] for x in second["context_before"]] == [6, 7, 8, 9, 10]
+    assert all("da" not in x for x in second["context_before"])
     assert [x["i"] for x in second["context_after"]] == []
     assert res.fallback == []
 

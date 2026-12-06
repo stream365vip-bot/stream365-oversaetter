@@ -211,10 +211,15 @@ class CachingClaude:
 
 
 def test_cache_tokens_are_priced_correctly():
-    # Opus 5.5: 4 USD ind, 20 USD ud pr. million. Cache-læs 10 %, cache-skriv 125 %.
+    # Opus 5.5: 4 USD ind, 20 USD ud pr. million. Cache-læs 5 % (0,20 USD), cache-skriv 125 %.
     price = model_price("claude-opus-5-5", 1000, 200, cache_read=3000, cache_write=2000)
-    assert price == pytest.approx((1000 * 4 + 3000 * 0.4 + 2000 * 5 + 200 * 20) / 1_000_000)
-    assert Config().price(1000, 200, 3000, 2000) == pytest.approx(price)
+    assert price == pytest.approx((1000 * 4 + 3000 * 0.2 + 2000 * 5 + 200 * 20) / 1_000_000)
+    # Sonnet 5.5: også 5 % (0,10 USD). Haiku 5.5 og ukendte modeller: 10 %.
+    assert model_price("claude-sonnet-5-5", 0, 0, cache_read=1_000_000) == pytest.approx(0.10)
+    assert model_price("claude-haiku-5-5", 0, 0, cache_read=1_000_000) == pytest.approx(0.01)
+    assert Config().price(1000, 200, 3000, 2000) == pytest.approx(
+        (1000 * 4 + 3000 * 0.4 + 2000 * 5 + 200 * 20) / 1_000_000
+    )
 
     used = []
     fake = CachingClaude()

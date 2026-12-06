@@ -143,7 +143,10 @@ def test_batch_requests_match_direct_calls():
     bid2 = request_payload(params)
     assert [x["i"] for x in bid2["context_before"]] == [46, 47, 48, 49, 50]
     assert bid2["context_before"][0]["da"] == "Dansk 46"
-    assert request_payload(fake.batches.requests[1]["params"])["context_before"] == []
+    # bid 3 og frem: de foregående replikker sendes på engelsk, når den danske tekst ikke findes endnu (6.12.2026)
+    bid3 = request_payload(fake.batches.requests[1]["params"])
+    assert [x["i"] for x in bid3["context_before"]] == [96, 97, 98, 99, 100]
+    assert all("da" not in x and x["en"] for x in bid3["context_before"])
 
 
 def test_errored_request_is_translated_directly(caplog):
@@ -230,8 +233,8 @@ def test_single_batch_sends_no_batch():
 def test_batch_factor_halves_every_token_kind():
     full = model_price("claude-opus-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000)
     half = model_price("claude-opus-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000, factor=BATCH_FACTOR)
-    # 4 ind + 20 ud + 0,4 cache-læs + 5 cache-skriv = 29,4; halv pris 14,7
-    assert abs(full - 29.4) < 1e-9 and abs(half - 14.7) < 1e-9
+    # 4 ind + 20 ud + 0,2 cache-læs + 5 cache-skriv = 29,2; halv pris 14,6
+    assert abs(full - 29.2) < 1e-9 and abs(half - 14.6) < 1e-9
     assert model_price("ukendt", 1, 1, factor=0.5) is None
 
 
@@ -247,11 +250,11 @@ def test_report_splits_price(tmp_path, capsys):
     assert code == 0
     report = capsys.readouterr().out
     assert "Batch: 2 bidder sendt, 2 lykkedes, 0 oversat direkte bagefter, ventetid 1 min 0 s" in report
-    # batch: 2 * (1.000.000*4 + 100.000*20 + 500.000*0,4 + 200.000*5) / 1e6 = 2 * 7,2 = 14,4 -> halv pris 7,2
-    assert "Pris batch (50 %): 7.2000 USD (tokens ind 3400000, ud 200000)" in report
+    # batch: 2 * (1.000.000*4 + 100.000*20 + 500.000*0,2 + 200.000*5) / 1e6 = 2 * 7,1 = 14,2 -> halv pris 7,1
+    assert "Pris batch (50 %): 7.1000 USD (tokens ind 3400000, ud 200000)" in report
     # direkte: 1.000.000*4 + 100.000*20 = 6
     assert "Pris direkte: 6.0000 USD" in report
-    assert "Pris: 13.2000 USD" in report
+    assert "Pris: 13.1000 USD" in report
     assert "Tokens ind: 4400000 (heraf cache-læs 1000000, cache-skriv 400000)" in report
     assert "Tokens ud: 300000" in report
     assert "batch-api on (timeout 90 min)" in report

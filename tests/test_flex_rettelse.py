@@ -1,0 +1,123 @@
+"""oversaet-test 7.12.2026: Googles Flex-takst, Gemini 4-priser, cachede tokens og --rettelse. Ingen rigtige kald."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from oversaetter.config import FLEX_FACTOR, model_price
+from oversaetter.oversaet import TierClient, ask_model, run_translate_test
+from oversaetter.srt import read_file
+from tests.helpers import cfg
+from tests.test_oversaet import FakeProvider, request_payload, translations
+from tests.test_trin_b5 import FakeClock, write_long
+
+MODEL = "gemini-4-hydrogen"
+LONG = "Denne danske linje om ting 3 er alt for lang til at stå på en enkelt linje"
+
+
+def answer(kwargs) -> str:
+    """Oversættelsen, hvor replik 3 er for lang - og rettelsen, når der spørges i rettelsesrunden."""
+    user = kwargs["messages"][-1]["content"]
+    if user.startswith("Fix only"):
+        return '```json\n{"fixes": [{"i": 3, "da": "Ting 3 er kort."}]}\n```'
+    lines = [{"i": x["i"], "da": LONG if x["i"] == 3 else f"Dansk {x['i']}"} for x in request_payload(kwargs)["lines"]]
+    return json.dumps({"lines": lines})
+
+
+def test_prices_for_gemini_4():
+    assert model_price(MODEL, 1_000_000, 100_000) == pytest.approx(1.5 + 0.75)
+    assert model_price("gemini-4-neon", 1_000_000, 100_000) == pytest.approx(3.0 + 1.5)
+    # cachet input 5 %, Flex halv pris
+    assert model_price(MODEL, 0, 0, cache_read=1_000_000) == pytest.approx(0.075)
+    assert model_price(MODEL, 1_000_000, 100_000, factor=FLEX_FACTOR) == pytest.approx(1.125)
+
+
+def test_cached_tokens_are_split_from_the_prompt_tokens():
+    class Cached(FakeProvider):
+        def create(self, **kwargs):
+            r = super().create(**kwargs)
+            r.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=600)
+            return r
+
+    reply = ask_model("gemini", Cached("gemini", lambda k: "{}"), MODEL, "low", "s", "u")
+    assert (reply.input_tokens, reply.cache_read) == (400, 600)
+
+
+def test_tier_client_adds_the_service_tier_and_remembers_the_answer():
+    fake = FakeProvider("gemini", lambda k: "{}")
+    real = fake.create
+
+    def create(**kwargs):
+        r = real(**kwargs)
+        r.service_tier = "flex"
+        return r
+
+    fake.chat.completions = SimpleNamespace(create=create)
+    tier = TierClient(fake, "flex")
+    ask_model("gemini", tier, MODEL, "low", "s", "u")
+    assert fake.requests[0]["service_tier"] == "flex" and tier.seen == {"flex"}
+
+
+def test_flex_run_reports_half_price(tmp_path, capsys):
+    en, out = write_long(tmp_path, 60), str(tmp_path / "ud.srt")
+    fake, clock = FakeProvider("gemini", translations, inp=1_000_000, out=100_000), FakeClock()
+    code = run_translate_test(cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, service_tier="flex")
+    assert code == 0
+    assert all(r["service_tier"] == "flex" for r in fake.requests) and len(fake.requests) == 2
+    report = capsys.readouterr().out
+    # 2 kald a (1.000.000*1,5 + 100.000*7,5) / 1e6 = 2,25 -> 4,5 -> halv pris 2,25
+    assert "Pris: 2.2500 USD" in report
+    assert "Takst: flex (prisen er regnet med 50% af listeprisen); Google svarede: ikke oplyst i svarene" in report
+    assert "takst flex" in report
+
+
+def test_service_tier_is_only_for_gemini(tmp_path, caplog):
+    en, out = write_long(tmp_path, 10), str(tmp_path / "ud.srt")
+    fake = FakeProvider("anthropic", translations)
+    assert run_translate_test(cfg(), en, out, "anthropic", "claude-opus-5-5", client=fake, service_tier="flex") == 2
+    assert fake.requests == [] and "--service-tier virker kun med --provider gemini" in caplog.text
+
+
+def test_fix_round_with_gemini_fixes_the_file_and_is_priced(tmp_path, capsys):
+    en, out = write_long(tmp_path, 10), str(tmp_path / "ud.srt")
+    fake, clock = FakeProvider("gemini", answer, inp=1_000_000, out=100_000), FakeClock()
+    code = run_translate_test(cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, fix_round=True)
+    assert code == 0
+    assert len(fake.requests) == 2  # oversættelsen og rettelsesrunden
+    fix_call = fake.requests[1]
+    assert fix_call["reasoning_effort"] == "low" and fix_call["model"] == MODEL
+    assert "senior editor of Danish subtitles" in fix_call["messages"][0]["content"]
+    assert read_file(out)[2].text == "Ting 3 er kort."  # filen er skrevet igen med rettelsen
+    report = capsys.readouterr().out
+    assert "Rettelsesflag fra kontrollen: 1 (" in report and "line_too_long=1" in report
+    assert "Rettelsesrunde: 1 af 1 flagede replikker rettet, 2.2500 USD (tokens ind 1000000, ud 100000)" in report
+    assert "Rettelsesflag efter rettelsesrunden: 0" in report
+    assert f"#3 før: {LONG}" in report and "#3 nu:  Ting 3 er kort." in report
+    assert "Pris: 4.5000 USD" in report  # oversættelse 2,25 + rettelsesrunde 2,25
+
+
+def test_fix_round_without_flags_is_not_run(tmp_path, capsys):
+    en, out = write_long(tmp_path, 10), str(tmp_path / "ud.srt")
+    fake = FakeProvider("gemini", translations)
+    assert run_translate_test(cfg(), en, out, "gemini", MODEL, client=fake, clock=FakeClock(), fix_round=True) == 0
+    assert len(fake.requests) == 1
+    assert "Rettelsesrunde: ingen flagede replikker - ikke kørt" in capsys.readouterr().out
+
+
+def test_fix_round_with_anthropic_uses_the_schema_as_in_production(tmp_path, capsys):
+    def claude(kwargs):
+        if kwargs["messages"][-1]["content"].startswith("Fix only"):
+            return '{"fixes": [{"i": 3, "da": "Ting 3 er kort."}]}'
+        return answer(kwargs)
+
+    en, out = write_long(tmp_path, 10), str(tmp_path / "ud.srt")
+    fake = FakeProvider("anthropic", claude)
+    code = run_translate_test(
+        cfg(), en, out, "anthropic", "claude-opus-5-5", "low", client=fake, clock=FakeClock(), fix_round=True
+    )
+    assert code == 0 and read_file(out)[2].text == "Ting 3 er kort."
+    assert fake.requests[1]["output_config"]["format"]["type"] == "json_schema"
+    assert "Rettelsesrunde: 1 af 1 flagede replikker rettet" in capsys.readouterr().out

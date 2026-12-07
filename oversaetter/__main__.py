@@ -197,6 +197,14 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen)",
     )
+    o.add_argument(
+        "--service-tier",
+        choices=("flex", "priority"),
+        help="kun gemini: Googles takst for kaldene; flex = halv pris mod svingende svartid (mål 1-15 min)",
+    )
+    o.add_argument(
+        "--rettelse", action="store_true", help="kør også driftens rettelsesrunde med samme model (koster et kald)"
+    )
     g = sub.add_parser("glem", help="slet en films række i databasen, så den behandles forfra")
     g.add_argument("what", help='titel, TMDB-id eller nøgle, fx "Idiots", 12345 eller movie:12')
     g.add_argument(
@@ -230,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
             batch_timeout=args.batch_timeout,
             batch_id=args.batch_id,
             extras=tuple(x.strip() for x in args.ekstra.split(",") if x.strip()),
+            service_tier=args.service_tier,
+            fix_round=args.rettelse,
         )
     from .runner import main as run_main
 

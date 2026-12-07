@@ -35,6 +35,7 @@ from .oversaet import (
     GLOSSARY_BATCH_TIMEOUT_MINUTES,
     BatchApi,
     BatchStats,
+    ask_model,
     build_system,
     drop_empty,
     filler_positions,
@@ -255,8 +256,14 @@ def fix_flagged(
     timeout: float,
     on_usage,
     extra: str = "",
+    provider: str = "anthropic",
+    model: str | None = None,
+    effort: str | None = None,
 ) -> dict[int, str]:
     """Ét kald til TRANSLATE_MODEL med de flagede replikker og 2 nabolinjer på hver side. Returnerer rettelser.
+
+    provider/model/effort (7.12.2026, kun oversaet-test --rettelse): kør runden hos en anden udbyder end Anthropic
+    med ask_model (uden JSON-skema; instruksen beskriver selv svarformatet). Driften bruger standardværdierne.
 
     En tom rettelse ("") betyder: slet replikken (kun når den engelske tekst er ren lydbeskrivelse/musik, trin B4f).
 
@@ -281,16 +288,26 @@ def fix_flagged(
     user = 'Fix only the lines with "fix": true and reply with JSON.\n\n' + json.dumps(
         {"lines": lines}, ensure_ascii=False
     )
+    model = model or cfg.translate_model
+    system = FIX_PROMPT.format(max_chars=min(40, cfg.max_line_chars)) + (f"\n\n{extra}" if extra else "")
+    reply = None
     try:
-        response = call_with_timeout(
-            client.messages.create,
-            timeout,
-            model=cfg.translate_model,
-            max_tokens=FIX_MAX_TOKENS,
-            system=FIX_PROMPT.format(max_chars=min(40, cfg.max_line_chars)) + (f"\n\n{extra}" if extra else ""),
-            messages=[{"role": "user", "content": user}],
-            output_config={"effort": cfg.translate_effort, "format": {"type": "json_schema", "schema": FIX_SCHEMA}},
-        )
+        if provider != "anthropic":
+            reply = call_with_timeout(ask_model, timeout, provider, client, model, effort, system, user)
+            response = None
+        else:
+            response = call_with_timeout(
+                client.messages.create,
+                timeout,
+                model=model,
+                max_tokens=FIX_MAX_TOKENS,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+                output_config={
+                    "effort": effort or cfg.translate_effort,
+                    "format": {"type": "json_schema", "schema": FIX_SCHEMA},
+                },
+            )
     except TimeoutError:
         log.error("Rettelsesrunden fik intet svar inden for %g sekunder (timeout) - ingen rettelser", timeout)
         return {}
@@ -300,23 +317,31 @@ def fix_flagged(
             raise blocked from e
         log.error("Rettelsesrunden fejlede (%s: %s) - ingen rettelser", type(e).__name__, str(e)[:200])
         return {}
-    usage = getattr(response, "usage", None)
+    if reply is not None:  # OpenAI-formatet (Gemini/DeepSeek)
+        on_usage(model, reply.input_tokens, reply.output_tokens, reply.cache_read, reply.cache_write)
+        if reply.stop != "ok":
+            log.error("Rettelsesrunden blev afbrudt (stop_reason=%s) - ingen rettelser", reply.stop)
+            return {}
+        start, end = reply.text.find("{"), reply.text.rfind("}")
+        text = reply.text[start : end + 1] if 0 <= start < end else reply.text  # tåler ```json-hegn
+    else:
+        usage = getattr(response, "usage", None)
 
-    def get(name: str) -> int:
-        return int(getattr(usage, name, 0) or 0)
+        def get(name: str) -> int:
+            return int(getattr(usage, name, 0) or 0)
 
-    on_usage(
-        cfg.translate_model,
-        get("input_tokens"),
-        get("output_tokens"),
-        get("cache_read_input_tokens"),
-        get("cache_creation_input_tokens"),
-    )
-    stop = getattr(response, "stop_reason", None)
-    if stop not in ("end_turn", None):
-        log.error("Rettelsesrunden blev afbrudt (stop_reason=%s) - ingen rettelser", stop)
-        return {}
-    text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), "")
+        on_usage(
+            model,
+            get("input_tokens"),
+            get("output_tokens"),
+            get("cache_read_input_tokens"),
+            get("cache_creation_input_tokens"),
+        )
+        stop = getattr(response, "stop_reason", None)
+        if stop not in ("end_turn", None):
+            log.error("Rettelsesrunden blev afbrudt (stop_reason=%s) - ingen rettelser", stop)
+            return {}
+        text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), "")
     try:
         fixes = json.loads(text)["fixes"]
         if not isinstance(fixes, list):

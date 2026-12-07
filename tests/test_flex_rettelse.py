@@ -197,3 +197,69 @@ def test_extra_register_adds_the_rule_to_the_fix_round_only_when_asked(tmp_path,
         assert code == 0
         fix_calls = [r for r in fake.requests if r["messages"][-1]["content"].startswith("Fix only")]
         assert fix_calls and (FIX_REGISTER_RULE in fix_calls[0]["messages"][0]["content"]) is wanted
+
+
+# --- 7.12.2026: Flex-køen er fuld (503) - vent og send til sidst til standardtakst -------------------------
+class Busy(Exception):
+    status_code = 503
+
+
+class BusyProvider(FakeProvider):
+    """Afviser de første `busy` flex-kald med 503. Kald uden service_tier (standard) lykkes altid."""
+
+    def __init__(self, busy, respond=translations, **kw):
+        super().__init__("gemini", respond, **kw)
+        self.busy, self.tiers = busy, []
+        plain = self.create
+
+        def create(**kwargs):
+            self.tiers.append(kwargs.get("service_tier"))
+            if kwargs.get("service_tier") == "flex" and self.busy > 0:
+                self.busy -= 1
+                raise Busy("Error code: 503 - high demand")
+            kwargs.pop("service_tier", None)
+            return plain(**kwargs)
+
+        self.chat.completions = SimpleNamespace(create=create)
+
+
+def test_flex_waits_and_tries_again_when_google_is_busy():
+    fake, waits = BusyProvider(2, lambda k: "{}"), []
+    tier = TierClient(fake, "flex", sleep=waits.append)
+    ask_model("gemini", tier, MODEL, "low", "s", "u")
+    assert waits == [5, 10] and fake.tiers == ["flex", "flex", "flex"]
+    assert (tier.busy, tier.waited, tier.standard_calls, tier.calls) == (2, 15, 0, 1)
+
+
+def test_flex_falls_back_to_standard_when_the_queue_stays_full():
+    fake, waits = BusyProvider(99, lambda k: "{}", inp=1000, out=100), []
+    tier = TierClient(fake, "flex", sleep=waits.append)
+    ask_model("gemini", tier, MODEL, "low", "s", "u")
+    assert waits == [5, 10, 20, 40] and fake.tiers == ["flex"] * 5 + [None]
+    assert (tier.busy, tier.standard_calls, tier.standard_tokens) == (5, 1, [1000, 100, 0])
+
+
+def test_other_errors_are_not_waited_on():
+    fake = FakeProvider("gemini", lambda k: "{}")
+
+    def create(**kwargs):
+        raise RuntimeError("Error code: 400 - bad request")
+
+    fake.chat.completions = SimpleNamespace(create=create)
+    waits = []
+    with pytest.raises(RuntimeError):
+        TierClient(fake, "flex", sleep=waits.append).create(model=MODEL, messages=[])
+    assert waits == []
+
+
+def test_report_adds_full_price_for_calls_that_ended_on_standard(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("oversaetter.oversaet.time.sleep", lambda s: None)
+    en, out = write_long(tmp_path, 60), str(tmp_path / "ud.srt")
+    fake, clock = BusyProvider(5, inp=1_000_000, out=100_000), FakeClock()
+    assert (
+        run_translate_test(cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, service_tier="flex") == 0
+    )
+    report = capsys.readouterr().out
+    # 2 kald a 2,25 USD til listepris; det ene endte på standardtakst: 1,125 + 2,25 = 3,375
+    assert "Pris: 3.3750 USD" in report
+    assert "1 kald endte på standardtakst (tillæg 1.1250 USD er med i prisen)" in report

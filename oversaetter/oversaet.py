@@ -625,6 +625,14 @@ def ask_model(
 FLEX_TIMEOUT = 900.0  # Flex svarer, når der er plads (mål 1-15 minutter): så længe ventes der på ét kald
 
 
+FLEX_WAITS = (5, 10, 20, 40)  # sekunder mellem nye forsøg, når Flex-køen er fuld (503)
+
+
+def is_busy(error: Exception) -> bool:
+    """Googles "high demand"-afvisning (HTTP 503): Flex-køen er fuld lige nu."""
+    return getattr(error, "status_code", None) == 503 or "Error code: 503" in str(error)
+
+
 TIER_HEADER = "x-gemini-service-tier"  # Googles svarhoved med den takst, der faktisk behandlede kaldet
 
 
@@ -633,30 +641,71 @@ class TierClient:
 
     seen: de takster, udbyderen selv oplyser - i svarhovedet x-gemini-service-tier eller i selve svaret
     (tomt, hvis den ikke oplyser det). counts: antal svar pr. oplyst takst. calls: antal svar i alt.
+
+    Flex er "hvis der er plads": afviser Google et flex-kald med 503, ventes der FLEX_WAITS sekunder mellem nye
+    forsøg (Googles anbefaling: 5 s, der fordobles). Er køen stadig fuld, sendes kaldet til standardtakst.
+    busy: antal 503-afvisninger, waited: sekunder ventet, standard_calls: kald der endte på standardtakst,
+    standard_tokens: deres tokens [ind uden cache, ud, cache-læs] - de koster fuld pris.
     """
 
-    def __init__(self, client, tier: str, timeout: float = FLEX_TIMEOUT):
+    def __init__(self, client, tier: str, timeout: float = FLEX_TIMEOUT, sleep=None):
         with_options = getattr(client, "with_options", None)
         self._client = with_options(timeout=timeout) if callable(with_options) else client
         self.tier, self.seen, self.counts, self.calls = tier, set(), {}, 0
+        self.busy, self.waited, self.standard_calls, self.standard_tokens = 0, 0.0, 0, [0, 0, 0]
+        self._sleep, self._lock = sleep or (lambda seconds: time.sleep(seconds)), threading.Lock()
         self.chat = self.completions = self
 
-    def create(self, **kwargs):
+    def _send(self, tier: str | None, kwargs: dict):
+        """Ét kald. Returnerer (svar, takst fra svarhovedet eller None)."""
         completions = self._client.chat.completions
+        extra = {} if tier is None else {"service_tier": tier}
         raw_api = getattr(completions, "with_raw_response", None)
-        header = None
-        if raw_api is not None:  # den rigtige klient: hent svaret med svarhoveder
-            raw = raw_api.create(service_tier=self.tier, **kwargs)
-            header = raw.headers.get(TIER_HEADER)
-            response = raw.parse()
-        else:
-            response = completions.create(service_tier=self.tier, **kwargs)
-        self.calls += 1
+        if raw_api is None:
+            return completions.create(**extra, **kwargs), None
+        raw = raw_api.create(**extra, **kwargs)  # den rigtige klient: hent svaret med svarhoveder
+        return raw.parse(), raw.headers.get(TIER_HEADER)
+
+    def create(self, **kwargs):
+        standard = False
+        try:
+            response, header = self._send(self.tier, kwargs)
+        except Exception as e:
+            if self.tier != "flex" or not is_busy(e):
+                raise
+            response = None
+            for wait in FLEX_WAITS:
+                with self._lock:
+                    self.busy += 1
+                    self.waited += wait
+                self._sleep(wait)
+                try:
+                    response, header = self._send(self.tier, kwargs)
+                    break
+                except Exception as again:
+                    if not is_busy(again):
+                        raise
+            if response is None:  # køen er stadig fuld: standardtakst, så bidden ikke ender på engelsk
+                with self._lock:
+                    self.busy += 1
+                log.warning("Flex er fuld efter %d ventetider - kaldet sendes til standardtakst", len(FLEX_WAITS))
+                response, header = self._send(None, kwargs)
+                standard = True
         got = header or getattr(response, "service_tier", None)
-        if got:
-            got = str(got).strip().lower()
-            self.seen.add(got)
-            self.counts[got] = self.counts.get(got, 0) + 1
+        with self._lock:
+            self.calls += 1
+            if standard:
+                usage = getattr(response, "usage", None)
+                inp, visible = _int(usage, "prompt_tokens"), _int(usage, "completion_tokens")
+                cached = min(inp, _int(getattr(usage, "prompt_tokens_details", None), "cached_tokens"))
+                self.standard_calls += 1
+                self.standard_tokens[0] += inp - cached
+                self.standard_tokens[1] += max(visible, _int(usage, "total_tokens") - inp)
+                self.standard_tokens[2] += cached
+            if got:
+                got = str(got).strip().lower()
+                self.seen.add(got)
+                self.counts[got] = self.counts.get(got, 0) + 1
         return response
 
     def said(self) -> str:
@@ -1502,12 +1551,23 @@ def run_translate_test(
     cache_read = res.cache_read + (bs.cache_read if bs else 0)
     cache_write = res.cache_write + (bs.cache_write if bs else 0)
     tier_line = []
+    flex_extra = 0.0
+    if tier is not None and tier.standard_calls:  # kald på standardtakst koster fuld pris, ikke FLEX_FACTOR
+        full = model_price(model, tier.standard_tokens[0], tier.standard_tokens[1], tier.standard_tokens[2])
+        flex_extra = (full or 0.0) * (1 - price_factor)
+        cost = None if cost is None else cost + flex_extra
     if tier is not None:
         tier_line = [
             f"Takst: {service_tier}"
             + (f" (prisen er regnet med {FLEX_FACTOR:.0%} af listeprisen)" if service_tier == "flex" else "")
             + f"; Google svarede: {tier.said()}"
         ]
+        if tier.busy:
+            tier_line.append(
+                f"Flex-kø: {tier.busy} afvisninger (503), ventet {tier.waited:g} s i alt, "
+                f"{tier.standard_calls} kald endte på standardtakst"
+                + (f" (tillæg {flex_extra:.4f} USD er med i prisen)" if flex_extra else "")
+            )
         if tier.mismatch():
             tier_line.append(
                 f"OBS: Google brugte en anden takst end {service_tier} i mindst ét svar - prisen ovenfor passer ikke."

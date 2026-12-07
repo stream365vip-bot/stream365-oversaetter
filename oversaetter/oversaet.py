@@ -623,24 +623,49 @@ def ask_model(
 FLEX_TIMEOUT = 900.0  # Flex svarer, når der er plads (mål 1-15 minutter): så længe ventes der på ét kald
 
 
+TIER_HEADER = "x-gemini-service-tier"  # Googles svarhoved med den takst, der faktisk behandlede kaldet
+
+
 class TierClient:
     """Lægger service_tier (fx "flex") på alle chat-kald til en OpenAI-kompatibel klient - kun oversaet-test.
 
-    seen: de takster, udbyderen selv skriver i svarene (tomt, hvis den ikke oplyser det).
+    seen: de takster, udbyderen selv oplyser - i svarhovedet x-gemini-service-tier eller i selve svaret
+    (tomt, hvis den ikke oplyser det). counts: antal svar pr. oplyst takst. calls: antal svar i alt.
     """
 
     def __init__(self, client, tier: str, timeout: float = FLEX_TIMEOUT):
         with_options = getattr(client, "with_options", None)
         self._client = with_options(timeout=timeout) if callable(with_options) else client
-        self.tier, self.seen = tier, set()
+        self.tier, self.seen, self.counts, self.calls = tier, set(), {}, 0
         self.chat = self.completions = self
 
     def create(self, **kwargs):
-        response = self._client.chat.completions.create(service_tier=self.tier, **kwargs)
-        got = getattr(response, "service_tier", None)
+        completions = self._client.chat.completions
+        raw_api = getattr(completions, "with_raw_response", None)
+        header = None
+        if raw_api is not None:  # den rigtige klient: hent svaret med svarhoveder
+            raw = raw_api.create(service_tier=self.tier, **kwargs)
+            header = raw.headers.get(TIER_HEADER)
+            response = raw.parse()
+        else:
+            response = completions.create(service_tier=self.tier, **kwargs)
+        self.calls += 1
+        got = header or getattr(response, "service_tier", None)
         if got:
-            self.seen.add(str(got))
+            got = str(got).strip().lower()
+            self.seen.add(got)
+            self.counts[got] = self.counts.get(got, 0) + 1
         return response
+
+    def said(self) -> str:
+        """Det, udbyderen oplyste om taksten, til rapporten."""
+        if not self.counts:
+            return "ikke oplyst (hverken i svarhovedet x-gemini-service-tier eller i svaret)"
+        return ", ".join(f"{name} i {n} af {self.calls} svar" for name, n in sorted(self.counts.items()))
+
+    def mismatch(self) -> bool:
+        """Sandt, hvis udbyderen oplyste en anden takst end den ønskede i mindst ét svar."""
+        return any(name != self.tier for name in self.counts)
 
 
 # --- svar og kontekst ----------------------------------------------------------------------------------
@@ -1471,12 +1496,15 @@ def run_translate_test(
     cache_write = res.cache_write + (bs.cache_write if bs else 0)
     tier_line = []
     if tier is not None:
-        said = ", ".join(sorted(tier.seen)) or "ikke oplyst i svarene"
         tier_line = [
             f"Takst: {service_tier}"
             + (f" (prisen er regnet med {FLEX_FACTOR:.0%} af listeprisen)" if service_tier == "flex" else "")
-            + f"; Google svarede: {said}"
+            + f"; Google svarede: {tier.said()}"
         ]
+        if tier.mismatch():
+            tier_line.append(
+                f"OBS: Google brugte en anden takst end {service_tier} i mindst ét svar - prisen ovenfor passer ikke."
+            )
     if not glossary:
         glossary_line = "Ordliste: slået fra"
     elif wordlist is None:

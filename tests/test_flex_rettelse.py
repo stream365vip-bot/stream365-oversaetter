@@ -265,114 +265,82 @@ def test_report_adds_full_price_for_calls_that_ended_on_standard(tmp_path, capsy
     assert "1 kald endte på standardtakst (tillæg 1.1250 USD er med i prisen)" in report
 
 
-# --- 7.12.2026: --batch-api med Gemini (Googles OpenAI-kompatible batch) ---------------------------------
-class FakeGeminiBatches:
-    """Googles batch som i OpenAI-SDK'et: files.create, batches.create/retrieve, files.content."""
+# --- 7.12.2026: --batch-api med Gemini (Googles egen batch med bidderne i kaldet) -------------------------
+def fake_google(monkeypatch, polls=2, drop=(), inp=10, out=10):
+    """Googles batch-REST: POST models/..:batchGenerateContent, GET batches/1. Svarer med translations()."""
+    from oversaetter.oversaet import GeminiBatchApi
 
-    def __init__(self, provider, polls=2, drop=()):
-        self.provider, self.polls, self.drop = provider, polls, set(drop)
-        self.uploaded, self.created = None, None
-        outer = self
+    seen = {"posts": [], "gets": 0}
 
-        class Files:
-            def create(self, file, purpose):
-                outer.uploaded = (file[1].decode(), purpose)
-                return SimpleNamespace(id="file-in")
-
-            def content(self, file_id):
-                lines = []
-                for raw in outer.uploaded[0].splitlines():
-                    req = json.loads(raw)
-                    if req["custom_id"] in outer.drop:
-                        continue
-                    body = req["body"]
-                    reply = outer.provider.create(**body)
-                    lines.append(
-                        json.dumps(
+    def http(self, method, path, body=None):
+        if method == "POST":
+            seen["posts"].append((path, body))
+            return {"name": "batches/1", "metadata": {"state": "JOB_STATE_PENDING"}}
+        seen["gets"] += 1
+        if seen["gets"] < polls:
+            return {"name": "batches/1", "metadata": {"state": "JOB_STATE_RUNNING"}}
+        items = []
+        for entry in seen["posts"][0][1]["batch"]["input_config"]["requests"]["requests"]:
+            key, req = entry["metadata"]["key"], entry["request"]
+            if key in drop:
+                continue
+            kwargs = {
+                "messages": [
+                    {"role": "system", "content": req["systemInstruction"]["parts"][0]["text"]},
+                    {"role": "user", "content": req["contents"][0]["parts"][0]["text"]},
+                ]
+            }
+            text = translations(kwargs)
+            items.append(
+                {
+                    "metadata": {"key": key},
+                    "response": {
+                        "candidates": [
                             {
-                                "custom_id": req["custom_id"],
-                                "response": {"status_code": 200, "body": reply.model_dump()},
+                                "content": {"parts": [{"text": "tænker", "thought": True}, {"text": text}]},
+                                "finishReason": "STOP",
                             }
-                        )
-                    )
-                return SimpleNamespace(text="\n".join(lines))
-
-        class Batches:
-            def create(self, input_file_id, endpoint, completion_window):
-                outer.created = (input_file_id, endpoint, completion_window)
-                return SimpleNamespace(id="batch-1", status="validating")
-
-            def retrieve(self, batch_id):
-                outer.polls -= 1
-                done = outer.polls <= 0
-                return SimpleNamespace(
-                    id=batch_id,
-                    status="completed" if done else "in_progress",
-                    output_file_id="file-out" if done else None,
-                    error_file_id=None,
-                    request_counts=SimpleNamespace(completed=0, failed=0, total=0),
-                )
-
-            def cancel(self, batch_id):
-                return SimpleNamespace(id=batch_id, status="cancelling", output_file_id=None, error_file_id=None)
-
-        self.files, self.batches = Files(), Batches()
-
-
-def _chat_completion(text, inp, out):
-    from openai.types.chat import ChatCompletion
-
-    return ChatCompletion.model_validate(
-        {
-            "id": "x",
-            "object": "chat.completion",
-            "created": 0,
-            "model": MODEL,
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
-            "usage": {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out},
+                        ],
+                        "usageMetadata": {"promptTokenCount": inp, "candidatesTokenCount": out},
+                    },
+                }
+            )
+        return {
+            "name": "batches/1",
+            "done": True,
+            "metadata": {"state": "JOB_STATE_SUCCEEDED"},
+            "response": {"inlinedResponses": {"inlinedResponses": items}},
         }
-    )
+
+    monkeypatch.setattr(GeminiBatchApi, "_http", http)
+    return seen
 
 
-def test_gemini_batch_sends_bid_2_and_on_and_prices_them_at_half(tmp_path, capsys):
+def test_gemini_batch_sends_bid_2_and_on_and_prices_them_at_half(tmp_path, capsys, monkeypatch):
     en, out = write_long(tmp_path, 150), str(tmp_path / "ud.srt")
     fake = FakeProvider("gemini", translations, inp=1_000_000, out=100_000)
-    direct = FakeProvider("gemini", translations).create  # Googles side af batchen
-
-    class Batchless:
-        def create(self, **kwargs):
-            r = direct(**kwargs)
-            return _chat_completion(r.choices[0].message.content, 1_000_000, 100_000)
-
-    batch = FakeGeminiBatches(Batchless())
-    fake.files, fake.batches = batch.files, batch.batches
+    seen = fake_google(monkeypatch, inp=1_000_000, out=100_000)
     code = run_translate_test(
         cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=FakeClock(), sleep=lambda s: None, batch_api=True
     )
     assert code == 0
     report = capsys.readouterr().out
-    assert batch.created == ("file-in", "/v1/chat/completions", "24h") and batch.uploaded[1] == "batch"
-    sent = [json.loads(x) for x in batch.uploaded[0].splitlines()]
-    assert [x["custom_id"] for x in sent] == ["2", "3"]
-    assert sent[0]["body"]["model"] == MODEL and sent[0]["body"]["reasoning_effort"] == "low"
+    path, body = seen["posts"][0]
+    assert path == f"models/{MODEL}:batchGenerateContent"
+    sent = body["batch"]["input_config"]["requests"]["requests"]
+    assert [x["metadata"]["key"] for x in sent] == ["2", "3"]
+    config = sent[0]["request"]["generationConfig"]
+    assert config["thinkingConfig"] == {"thinkingLevel": "low"} and config["responseMimeType"] == "application/json"
     assert len(fake.requests) == 1  # kun bid 1 direkte
     # bid 1 direkte 2,25 USD; bid 2 og 3 i batch: 2 x 2,25 x 0,5 = 2,25
     assert "Batch: 2 bidder sendt, 2 lykkedes, 0 oversat direkte bagefter" in report
     assert "Pris batch (50 %): 2.2500 USD" in report
 
 
-def test_gemini_batch_missing_answers_are_translated_directly(tmp_path, capsys):
+def test_gemini_batch_missing_answers_are_translated_directly(tmp_path, capsys, monkeypatch):
     en, out = write_long(tmp_path, 150), str(tmp_path / "ud.srt")
     fake = FakeProvider("gemini", translations)
-    direct = FakeProvider("gemini", translations).create
-
-    class Batchless:
-        def create(self, **kwargs):
-            r = direct(**kwargs)
-            return _chat_completion(r.choices[0].message.content, 10, 10)
-
-    batch = FakeGeminiBatches(Batchless(), drop={"3"})
-    fake.files, fake.batches = batch.files, batch.batches
+    fake_google(monkeypatch, drop={"3"})
     code = run_translate_test(
         cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=FakeClock(), sleep=lambda s: None, batch_api=True
     )
@@ -380,3 +348,19 @@ def test_gemini_batch_missing_answers_are_translated_directly(tmp_path, capsys):
     report = capsys.readouterr().out
     assert "1 oversat direkte bagefter" in report and "Faldt tilbage til engelsk: 0" in report
     assert len(fake.requests) == 2  # bid 1 og den manglende bid 3 direkte
+
+
+def test_gemini_batch_that_cannot_be_sent_falls_back_to_direct(tmp_path, capsys, monkeypatch):
+    from oversaetter.oversaet import GeminiBatchApi
+
+    def http(self, method, path, body=None):
+        raise RuntimeError("HTTP 404: not found")
+
+    monkeypatch.setattr(GeminiBatchApi, "_http", http)
+    en, out = write_long(tmp_path, 150), str(tmp_path / "ud.srt")
+    fake = FakeProvider("gemini", translations)
+    code = run_translate_test(
+        cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=FakeClock(), sleep=lambda s: None, batch_api=True
+    )
+    assert code == 0 and len(fake.requests) == 3
+    assert "0 lykkedes, 2 oversat direkte bagefter" in capsys.readouterr().out

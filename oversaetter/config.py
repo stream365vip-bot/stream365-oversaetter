@@ -28,6 +28,8 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "deepseek-v4-pro": (0.66, 1.98),
     "deepseek-flash": (0.15, 0.60),
     "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-4-hydrogen": (1.50, 7.50),  # listepris 6.12.2026; tænke-tokens tæller som tokens ud
+    "gemini-4-neon": (3.0, 15.0),
 }
 
 
@@ -35,7 +37,15 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
 CACHE_READ_FACTOR = 0.1
 CACHE_WRITE_FACTOR = 1.25
 # Opus 5.5 og Sonnet 5.5: cache-læsning koster 5 % (0,20 og 0,10 USD pr. mio., Anthropics prisliste 6.12.2026).
-CACHE_READ_FACTORS: dict[str, float] = {"claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05}
+# Gemini 4 Hydrogen/Neon: cachet input koster også 5 % (0,075 af 1,50 USD pr. mio., slået op 6.12.2026).
+CACHE_READ_FACTORS: dict[str, float] = {
+    "claude-opus-5-5": 0.05,
+    "claude-sonnet-5-5": 0.05,
+    "gemini-4-hydrogen": 0.05,
+    "gemini-4-neon": 0.05,
+}
+# Googles Flex-takst (service_tier=flex): halv pris mod svingende svartid. Kun i oversaet-test (7.12.2026).
+FLEX_FACTOR = 0.5
 # Message Batches (Anthropic): 50 % af prisen på alle tokens, også prompt-cachens (--batch-api og BATCH_API=true).
 BATCH_FACTOR = 0.5
 

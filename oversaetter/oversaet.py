@@ -30,7 +30,7 @@ from .checks import (
     only_filler,
     plain,
 )
-from .config import BATCH_FACTOR, Config, model_price, read_key
+from .config import BATCH_FACTOR, FLEX_FACTOR, Config, model_price, read_key
 from .deadline import call_with_timeout
 from .konto import AccountBlocked, account_problem
 from .srt import Cue, read_file, write_file_atomic
@@ -603,12 +603,44 @@ def ask_model(
     usage = getattr(response, "usage", None)
     inp, visible = _int(usage, "prompt_tokens"), _int(usage, "completion_tokens")
     out = max(visible, _int(usage, "total_tokens") - inp)  # tænke-tokens tælles ikke altid med i completion_tokens
+    # Automatisk cache (Gemini): de cachede tokens er en del af prompt_tokens og koster mindre.
+    cached = min(inp, _int(getattr(usage, "prompt_tokens_details", None), "cached_tokens"))
     # Tænke-tokens: udbyderens eget tal, ellers forskellen mellem alt output og det synlige svar.
     think = _int(getattr(usage, "completion_tokens_details", None), "reasoning_tokens") or max(0, out - visible)
     choice = response.choices[0]
     finish = getattr(choice, "finish_reason", None)
     text = getattr(choice.message, "content", None) or ""
-    return Reply(text, inp, out, "ok" if finish in ("stop", None) else str(finish), think_tokens=think)
+    return Reply(
+        text,
+        inp - cached,
+        out,
+        "ok" if finish in ("stop", None) else str(finish),
+        cache_read=cached,
+        think_tokens=think,
+    )
+
+
+FLEX_TIMEOUT = 900.0  # Flex svarer, når der er plads (mål 1-15 minutter): så længe ventes der på ét kald
+
+
+class TierClient:
+    """Lægger service_tier (fx "flex") på alle chat-kald til en OpenAI-kompatibel klient - kun oversaet-test.
+
+    seen: de takster, udbyderen selv skriver i svarene (tomt, hvis den ikke oplyser det).
+    """
+
+    def __init__(self, client, tier: str, timeout: float = FLEX_TIMEOUT):
+        with_options = getattr(client, "with_options", None)
+        self._client = with_options(timeout=timeout) if callable(with_options) else client
+        self.tier, self.seen = tier, set()
+        self.chat = self.completions = self
+
+    def create(self, **kwargs):
+        response = self._client.chat.completions.create(service_tier=self.tier, **kwargs)
+        got = getattr(response, "service_tier", None)
+        if got:
+            self.seen.add(str(got))
+        return response
 
 
 # --- svar og kontekst ----------------------------------------------------------------------------------
@@ -1166,6 +1198,8 @@ def run_translate_test(
     sleep=time.sleep,
     batch_id: str | None = None,
     extras: tuple[str, ...] = (),
+    service_tier: str | None = None,
+    fix_round: bool = False,
 ) -> int:
     """show_context (--vis-kontekst): filmkonteksten og ordlisten (termer og tiltaler) skrives øverst i rapporten.
 
@@ -1173,7 +1207,14 @@ def run_translate_test(
     (--batch-timeout) er minutter, før batchen aflyses, og resten oversættes direkte.
     batch_id (--batch-id, kun anthropic): send ingen batch, men hent svarene for bid 2 og frem fra en eksisterende
     batch (fx en, der allerede er betalt); bidder, der mangler eller fejler, oversættes direkte som ved --batch-api.
+    service_tier (--service-tier, kun gemini, 7.12.2026): Googles takst for alle kald; "flex" er halv pris mod
+    svingende svartid, og prisen i rapporten regnes med FLEX_FACTOR.
+    fix_round (--rettelse, 7.12.2026): kør driftens rettelsesrunde på de flagede replikker med samme model, skriv
+    den rettede fil, og vis runden for sig i rapporten.
     """
+    if service_tier and provider != "gemini":
+        log.error("--service-tier virker kun med --provider gemini, ikke %s - kør uden --service-tier", provider)
+        return 2
     if os.path.abspath(out) == os.path.abspath(en_path):
         log.error("--out må ikke være den samme fil som --en")
         return 2
@@ -1227,6 +1268,10 @@ def run_translate_test(
     if effort and provider == "deepseek":
         log.warning("--effort bruges ikke hos DeepSeek og ignoreres")
         effort = None
+    tier = None
+    if service_tier:
+        client = tier = TierClient(client, service_tier)
+    price_factor = FLEX_FACTOR if service_tier == "flex" else 1.0
     parallel = max(1, parallel)
     on = {True: "on", False: "off"}
     switches = f"prompt {prompt}, kontekst {on[context]}, ordliste {on[glossary]}, parallel {parallel}"
@@ -1238,12 +1283,18 @@ def run_translate_test(
         switches += f", batch-id {batch_id}"
     if extras:
         switches += f", ekstra {'+'.join(extras)}"
+    if service_tier:
+        switches += f", takst {service_tier}"
+    if fix_round:
+        switches += ", rettelsesrunde on"
 
     started = clock()
     log.info("oversaet-test: %d replikker, %s/%s, bidder af %d, %s", len(en_cues), provider, model, batch, switches)
     en = [c.text for c in en_cues]
     notes = speaker_notes(hi_result, prompt)
     call_timeout = max(1.0, cfg.proofread_call_timeout_minutes * 60)
+    if service_tier == "flex":
+        call_timeout = max(call_timeout, FLEX_TIMEOUT)
 
     ctx_text = None
     if context:
@@ -1317,9 +1368,78 @@ def run_translate_test(
     fix = fix_flags(flags)
     counts = Counter(f for fl in fix.values() for f in fl)
     info_counts = Counter(f for fl in flags.values() for f in fl if f in INFO_FLAGS)
+    examples = [f"  #{p + 1} {', '.join(fl)}: {da_cues[p].text.replace(chr(10), ' / ')}" for p, fl in fix.items()]
+
+    # --rettelse: driftens rettelsesrunde med samme model. Filen skrives igen med rettelserne.
+    fix_lines: list[str] = []
+    fix_cost: float | None = 0.0
+    if fix_round and fix:
+        from .direct import fix_flagged  # her, fordi direct.py selv henter fra dette modul
+
+        used = {"inp": 0, "out": 0, "read": 0, "write": 0}
+
+        def fix_usage(_model, inp, out, cache_read=0, cache_write=0, _factor=1.0):
+            used["inp"] += inp
+            used["out"] += out
+            used["read"] += cache_read
+            used["write"] += cache_write
+
+        extra = "\n\n".join(x for x in (ctx_text, wordlist.block() if wordlist else "") if x)
+        fix_started = clock()
+        try:
+            fixes = fix_flagged(
+                da_cues,
+                [en_cues[p].text for p in kept],
+                fix,
+                cfg,
+                client,
+                call_timeout,
+                fix_usage,
+                extra,
+                provider=provider,
+                model=model,
+                effort=effort,
+            )
+        except AccountBlocked as e:
+            log.error("%s - rettelsesrunden blev ikke kørt", e.reason)
+            fixes = {}
+        fixed = [replace(c, text=fixes[p]) if fixes.get(p) else c for p, c in enumerate(da_cues)]
+        write_file_atomic(out, fixed)
+        after = fix_flags(
+            check_all(
+                fixed,
+                EnglishIndex(en_cues),
+                cfg.max_line_chars,
+                cfg.bad_words(),
+                wordlist,
+                strict=True,
+                reading_speed_max=cfg.reading_speed_max,
+            )
+        )
+        fix_cost = model_price(model, used["inp"], used["out"], used["read"], used["write"], factor=price_factor)
+        sent = min(len(fix), cfg.max_fix_lines)
+        fix_lines = [
+            f"Rettelsesrunde: {len(fixes)} af {sent} flagede replikker rettet, "
+            + ("pris ukendt" if fix_cost is None else f"{fix_cost:.4f} USD")
+            + f" (tokens ind {used['inp'] + used['read'] + used['write']}, ud {used['out']}), "
+            + f"tid {_duration(clock() - fix_started)}",
+            f"Rettelsesflag efter rettelsesrunden: {len(after)}",
+            *[
+                f"  #{p + 1} før: {da_cues[p].text.replace(chr(10), ' / ')}\n  #{p + 1} nu:  "
+                + fixes[p].replace(chr(10), " / ")
+                for p in sorted(fixes)[:10]
+                if fixes[p]
+            ],
+        ]
+    elif fix_round:
+        fix_lines = ["Rettelsesrunde: ingen flagede replikker - ikke kørt"]
+    elapsed = clock() - started
+
     inp, outp = res.input_tokens, res.output_tokens
-    cost = model_price(model, inp, outp, res.cache_read, res.cache_write)
+    cost = model_price(model, inp, outp, res.cache_read, res.cache_write, factor=price_factor)
     glossary_batched = wordlist is not None and wordlist.batched
+    if wordlist is not None and wordlist.cost is not None:
+        wordlist.cost *= price_factor
     if wordlist is not None:
         inp, outp = inp + wordlist.input_tokens, outp + wordlist.output_tokens
         if not glossary_batched:  # en ordliste fra en batch står på sin egen linje, ikke under "Pris direkte"
@@ -1345,9 +1465,18 @@ def run_translate_test(
         ]
     if glossary_batched:
         cost = None if cost is None or wordlist.cost is None else cost + wordlist.cost
+    if fix_lines and fix_cost:  # rettelsesrunden tæller med i den samlede pris
+        cost = None if cost is None else cost + fix_cost
     cache_read = res.cache_read + (bs.cache_read if bs else 0)
     cache_write = res.cache_write + (bs.cache_write if bs else 0)
-    examples = [f"  #{p + 1} {', '.join(fl)}: {da_cues[p].text.replace(chr(10), ' / ')}" for p, fl in fix.items()]
+    tier_line = []
+    if tier is not None:
+        said = ", ".join(sorted(tier.seen)) or "ikke oplyst i svarene"
+        tier_line = [
+            f"Takst: {service_tier}"
+            + (f" (prisen er regnet med {FLEX_FACTOR:.0%} af listeprisen)" if service_tier == "flex" else "")
+            + f"; Google svarede: {said}"
+        ]
     if not glossary:
         glossary_line = "Ordliste: slået fra"
     elif wordlist is None:
@@ -1376,7 +1505,7 @@ def run_translate_test(
             + (f" (heraf {len(en_cues) - len(kept)} med kun fyldlyde fjernet)" if len(kept) < len(en_cues) else ""),
             f"Bidder: {res.batches} (kald i alt: {res.calls})",
             f"Tokens ind: {inp + cache_read + cache_write}"
-            + (f" (heraf cache-læs {cache_read}, cache-skriv {cache_write})" if cache else ""),
+            + (f" (heraf cache-læs {cache_read}, cache-skriv {cache_write})" if cache or cache_read else ""),
             f"Tokens ud: {outp}",
             *(
                 [f"Tænkning: {res.thinking_calls} af {res.calls} direkte kald havde en tænkeblok"]
@@ -1385,6 +1514,7 @@ def run_translate_test(
             ),
             *([f"Tænke-tokens: {res.think_tokens} af {outp} tokens ud"] if provider != "anthropic" else []),
             "Pris: " + ("pris ukendt" if cost is None else f"{cost:.4f} USD"),
+            *tier_line,
             *batch_lines,
             f"Tid: {_duration(elapsed)}",
             f"Rettelsesflag fra kontrollen: {len(fix)}"
@@ -1392,6 +1522,7 @@ def run_translate_test(
             f"Informationsflag (sendes ikke til rettelse): {count_info(flags)}"
             + (" (" + ", ".join(f"{k}={v}" for k, v in info_counts.most_common()) + ")" if info_counts else ""),
             *(["Eksempler:", *examples[:10]] if examples else []),
+            *fix_lines,
             f"Faldt tilbage til engelsk: {len(fallback)}"
             + (f" (replik {_numbers([p + 1 for p in fallback])})" if fallback else ""),
             "Kreditlinje: ingen (testtilstand)",

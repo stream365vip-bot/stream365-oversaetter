@@ -269,14 +269,14 @@ def test_report_without_batch_api_is_unchanged(tmp_path, capsys):
 
 
 # --- afvisning og kommandolinje -------------------------------------------------------------------------
-@pytest.mark.parametrize("provider", ["deepseek", "gemini"])
+@pytest.mark.parametrize("provider", ["deepseek"])
 def test_batch_api_rejected_for_other_providers(tmp_path, caplog, provider):
     en = write_en(tmp_path)
     fake = FakeProvider(provider, translations)
     with caplog.at_level(logging.ERROR, logger="oversaetter"):
         code = run_translate_test(cfg(), en, str(tmp_path / "ud.srt"), provider, "model-x", client=fake, batch_api=True)
     assert code == 2 and fake.requests == []
-    assert "--batch-api virker kun med --provider anthropic" in caplog.text
+    assert "--batch-api virker kun med" in caplog.text
     assert not (tmp_path / "ud.srt").exists()
 
 

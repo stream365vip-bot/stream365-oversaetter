@@ -188,7 +188,9 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--hi", choices=("on", "off"), default="on", help="rens HI/SDH-kilden før bidderne (standard on)")
     o.add_argument("--vis-kontekst", action="store_true", help="skriv filmkonteksten og ordlisten øverst i rapporten")
     o.add_argument(
-        "--batch-api", action="store_true", help="bid 2 og frem som én Anthropic Message Batch (50 %% rabat)"
+        "--batch-api",
+        action="store_true",
+        help="bid 2 og frem som én batch (50 %% rabat): Anthropics Message Batches eller Googles batch (gemini)",
     )
     o.add_argument("--batch-timeout", type=float, default=90, help="minutter før batchen aflyses (standard 90)")
     o.add_argument("--batch-id", help="hent svarene fra en eksisterende batch i stedet for at sende en ny")

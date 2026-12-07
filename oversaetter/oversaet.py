@@ -512,128 +512,172 @@ class BatchApi:
         log.info("Batch %s: %d svar hentet (%d lykkedes)", batch_id, len(items), len(outcome.replies))
 
 
-GEMINI_BATCH_DONE = ("completed", "failed", "expired", "cancelled")
+GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_BATCH_DONE = ("SUCCEEDED", "FAILED", "CANCELLED", "EXPIRED")
+
+
+def gemini_request(params: dict) -> dict:
+    """chat_params (OpenAI-form) som en GenerateContentRequest i Googles eget format - til Googles batch."""
+    system = next((m["content"] for m in params["messages"] if m["role"] == "system"), "")
+    user = next((m["content"] for m in params["messages"] if m["role"] == "user"), "")
+    config: dict = {"responseMimeType": "application/json", "temperature": params.get("temperature", TEMPERATURE)}
+    if params.get("reasoning_effort"):
+        config["thinkingConfig"] = {"thinkingLevel": params["reasoning_effort"]}
+    return {
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "systemInstruction": {"parts": [{"text": system}]},
+        "generationConfig": config,
+    }
+
+
+def gemini_reply(response: dict) -> Reply:
+    """Et GenerateContentResponse (Googles eget format, fra batchen) som Reply. Tænke-dele springes over."""
+    usage = response.get("usageMetadata") or {}
+    inp = int(usage.get("promptTokenCount") or 0)
+    cached = min(inp, int(usage.get("cachedContentTokenCount") or 0))
+    think = int(usage.get("thoughtsTokenCount") or 0)
+    out = int(usage.get("candidatesTokenCount") or 0) + think
+    candidate = (response.get("candidates") or [{}])[0]
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    finish = candidate.get("finishReason")
+    return Reply(
+        text,
+        inp - cached,
+        out,
+        "ok" if finish in ("STOP", None) else str(finish).lower(),
+        cache_read=cached,
+        think_tokens=think,
+    )
 
 
 class GeminiBatchApi:
     """oversaet-test --batch-api med Gemini: bidderne sendes som én batch hos Google (halv pris, kun testtilstanden).
 
-    Bruger Googles OpenAI-kompatible batch: en JSONL-fil uploades (files.create, purpose "batch"), batches.create
-    starter jobbet, og batches.retrieve spørges hvert `poll` sekund. Googles mål er svar inden for 24 timer, men
-    oftest hurtigere. Er batchen ikke færdig efter `timeout_minutes`, aflyses den, og resten oversættes direkte.
-    Samme grænseflade som BatchApi: run(requests) med {"custom_id", "params"} -> BatchOutcome.
+    Googles egen batch (models/{model}:batchGenerateContent) med bidderne direkte i kaldet (under 20 MB), fordi den
+    OpenAI-kompatible adresse svarede 404 på upload af filen (7.12.2026). batches/{id} spørges hvert `poll` sekund,
+    og svarene læses fra response.inlinedResponses. Googles mål er svar inden for 24 timer, men oftest hurtigere.
+    Er batchen ikke færdig efter `timeout_minutes`, aflyses den, og resten oversættes direkte.
+    Samme grænseflade som BatchApi: run(requests) med {"custom_id", "params"} (chat_params) -> BatchOutcome.
+    http(metode, sti, json) -> dict kan skiftes ud i tests.
     """
 
     batch_id = None  # --batch-id findes kun for Anthropic
 
     def __init__(
         self,
-        client,
+        api_key: str,
         timeout_minutes: float = 90,
         sleep=time.sleep,
         clock=time.monotonic,
-        poll=30.0,
-        log_every=300.0,
-        call_timeout=60.0,
+        poll: float = 30.0,
+        log_every: float = 300.0,
+        call_timeout: float = 120.0,
+        http=None,
     ):
-        self.client, self.timeout = client, max(0.0, timeout_minutes * 60)
+        self.api_key, self.timeout = api_key, max(0.0, timeout_minutes * 60)
         self.sleep, self.clock, self.poll, self.log_every = sleep, clock, poll, log_every
         self.call_timeout = call_timeout
+        self.http = http or self._http
+
+    def _http(self, method: str, path: str, body: dict | None = None) -> dict:
+        import httpx
+
+        r = httpx.request(
+            method,
+            f"{GEMINI_API}/{path}",
+            json=body,
+            headers={"x-goog-api-key": self.api_key},
+            timeout=self.call_timeout,
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
+        return r.json() if r.content else {}
+
+    @staticmethod
+    def _state(op: dict) -> str:
+        state = str((op.get("metadata") or {}).get("state") or op.get("state") or "")
+        return state.split("_STATE_")[-1] if "_STATE_" in state else state
 
     def run(self, requests: list[dict]) -> BatchOutcome:
         outcome = BatchOutcome()
         if not requests:
             return outcome
         started = self.clock()
-        lines = [
-            json.dumps(
-                {"custom_id": r["custom_id"], "method": "POST", "url": "/v1/chat/completions", "body": r["params"]},
-                ensure_ascii=False,
-            )
-            for r in requests
-        ]
+        model = requests[0]["params"]["model"]
+        body = {
+            "batch": {
+                "display_name": "oversaet-test",
+                "input_config": {
+                    "requests": {
+                        "requests": [
+                            {"request": gemini_request(r["params"]), "metadata": {"key": r["custom_id"]}}
+                            for r in requests
+                        ]
+                    }
+                },
+            }
+        }
         try:
-            upload = self.client.files.create(
-                file=("oversaet-test.jsonl", ("\n".join(lines) + "\n").encode()), purpose="batch"
-            )
-            batch = self.client.batches.create(
-                input_file_id=upload.id, endpoint="/v1/chat/completions", completion_window="24h"
-            )
+            op = self.http("POST", f"models/{model}:batchGenerateContent", body)
         except Exception as e:
             why = f"batchen kunne ikke sendes ({type(e).__name__})"
-            log.error("Googles batch kunne ikke sendes (%s: %s) - oversætter direkte", type(e).__name__, str(e)[:300])
+            log.error("Googles batch kunne ikke sendes (%s: %s) - oversætter direkte", type(e).__name__, str(e)[:500])
             outcome.problems = {r["custom_id"]: why for r in requests}
             outcome.seconds = self.clock() - started
             return outcome
-        batch_id, status = batch.id, str(getattr(batch, "status", ""))
-        log.info("Googles batch %s sendt med %d bidder - spørger hvert %g. sekund", batch_id, len(requests), self.poll)
+        name = op.get("name") or (op.get("metadata") or {}).get("name") or ""
+        state = self._state(op)
+        log.info("Googles batch %s sendt med %d bidder - spørger hvert %g. sekund", name, len(requests), self.poll)
         next_log = started + self.log_every
-        while status not in GEMINI_BATCH_DONE:
+        while not op.get("done") and state not in GEMINI_BATCH_DONE:
             if self.clock() - started >= self.timeout:
                 log.warning(
                     "Googles batch %s er ikke færdig efter %s (--batch-timeout) - aflyser den og oversætter direkte",
-                    batch_id,
+                    name,
                     _duration(self.clock() - started),
                 )
                 outcome.canceled = True
                 try:
-                    batch = self.client.batches.cancel(batch_id)
+                    self.http("POST", f"{name}:cancel", {})
                 except Exception as e:
-                    log.error("Kunne ikke aflyse Googles batch %s (%s: %s)", batch_id, type(e).__name__, str(e)[:200])
+                    log.error("Kunne ikke aflyse Googles batch %s (%s: %s)", name, type(e).__name__, str(e)[:200])
                 break
             self.sleep(self.poll)
             try:
-                batch = call_with_timeout(self.client.batches.retrieve, self.call_timeout, batch_id)
-                status = str(getattr(batch, "status", ""))
-                counts = getattr(batch, "request_counts", None)
-                log.info(
-                    "Googles batch %s: status %s (færdige %d, fejlet %d af %d)",
-                    batch_id,
-                    status,
-                    _int(counts, "completed"),
-                    _int(counts, "failed"),
-                    _int(counts, "total"),
-                )
+                op = self.http("GET", name)
+                state = self._state(op)
+                log.info("Googles batch %s: %s", name, state or "?")
             except Exception as e:
-                log.warning("Kunne ikke spørge til Googles batch %s (%s: %s)", batch_id, type(e).__name__, str(e)[:200])
+                log.warning("Kunne ikke spørge til Googles batch %s (%s: %s)", name, type(e).__name__, str(e)[:200])
             if self.clock() >= next_log:
                 next_log += self.log_every
-                log.info("Venter stadig på Googles batch %s: %s ventet", batch_id, _duration(self.clock() - started))
-        log.info("Googles batch %s: %s efter %s", batch_id, status or "?", _duration(self.clock() - started))
-        self._results(batch, outcome)
+                log.info("Venter stadig på Googles batch %s: %s ventet", name, _duration(self.clock() - started))
+        log.info("Googles batch %s: %s efter %s", name, state or "?", _duration(self.clock() - started))
+        self._results(op, requests, outcome)
         for r in requests:
             if r["custom_id"] not in outcome.replies and r["custom_id"] not in outcome.problems:
-                outcome.problems[r["custom_id"]] = f"manglede i Googles batch (status {status or '?'})"
+                outcome.problems[r["custom_id"]] = f"manglede i Googles batch (status {state or '?'})"
         outcome.seconds = self.clock() - started
         return outcome
 
-    def _results(self, batch, outcome: BatchOutcome) -> None:
-        from openai.types.chat import ChatCompletion
-
-        for name in ("output_file_id", "error_file_id"):
-            file_id = getattr(batch, name, None)
-            if not file_id:
-                continue
+    def _results(self, op: dict, requests: list[dict], outcome: BatchOutcome) -> None:
+        found = (op.get("response") or {}).get("inlinedResponses") or []
+        if isinstance(found, dict):
+            found = found.get("inlinedResponses") or []
+        for i, item in enumerate(found):
+            key = str(
+                (item.get("metadata") or {}).get("key") or (requests[i]["custom_id"] if i < len(requests) else "")
+            )
             try:
-                text = self.client.files.content(file_id).text
+                if item.get("response"):
+                    outcome.replies[key] = gemini_reply(item["response"])
+                else:
+                    outcome.problems[key] = f"fejl i Googles batch: {str(item.get('error'))[:200]}"
             except Exception as e:
-                log.error("Kunne ikke hente %s fra Googles batch (%s: %s)", name, type(e).__name__, str(e)[:200])
-                continue
-            for line in text.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                    cid = str(item.get("custom_id") or item.get("key") or "")
-                    response = item.get("response") or {}
-                    body = response.get("body", response) if isinstance(response, dict) else {}
-                    if isinstance(body, dict) and body.get("choices"):
-                        outcome.replies[cid] = openai_reply(ChatCompletion.model_validate(body))
-                    else:
-                        error = item.get("error") or (body.get("error") if isinstance(body, dict) else None)
-                        outcome.problems[cid] = f"fejl i Googles batch: {str(error or line)[:200]}"
-                except Exception as e:
-                    log.warning("Kunne ikke læse en linje fra Googles batch (%s): %s", type(e).__name__, line[:300])
+                log.warning("Kunne ikke læse svar %s fra Googles batch (%s: %s)", key, type(e).__name__, str(e)[:200])
+        if (op.get("response") or {}).get("responsesFile"):
+            log.error("Googles batch lagde svarene i en fil - det understøtter testen ikke endnu")
         log.info("Googles batch: %d svar hentet", len(outcome.replies))
 
 
@@ -1564,7 +1608,7 @@ def run_translate_test(
             cache=cache,
             notes=notes,
             batch_api=(
-                GeminiBatchApi(raw_client, batch_timeout, sleep=sleep, clock=clock)
+                GeminiBatchApi(getattr(raw_client, "api_key", ""), batch_timeout, sleep=sleep, clock=clock)
                 if batch_api and provider == "gemini"
                 else BatchApi(client, batch_timeout, sleep=sleep, clock=clock, batch_id=batch_id)
                 if batch_api or batch_id

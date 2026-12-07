@@ -581,7 +581,7 @@ class GeminiBatchApi:
         self.http = http or self._http
 
     def _http(self, method: str, path: str, body: dict | None = None) -> dict:
-        import httpx
+        import httpx2 as httpx
 
         r = httpx.request(
             method,

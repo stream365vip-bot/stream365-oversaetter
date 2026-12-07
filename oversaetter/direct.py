@@ -76,6 +76,12 @@ flagged line is already correct, return it unchanged. Reply ONLY with JSON {{"fi
 text>"}}]}}."""
 
 
+# oversaet-test --ekstra register (7.12.2026): rettelsesrunden gjorde "pik" til "nar" i Snatch og dræbte et ordspil.
+FIX_REGISTER_RULE = """Keep the register of the English line. Never make a swear word, an insult or a vulgar \
+expression milder than it is, and keep a pun or wordplay that works in Danish. If the only way to follow the \
+flag (for example a glossary term) would soften the line or break a pun, return the line unchanged."""
+
+
 class NoEnglish(Exception):
     """Ingen engelsk tekst, der kan oversættes. permanent=True: prøv ikke igen (fx kun billedbaserede spor)."""
 
@@ -259,6 +265,7 @@ def fix_flagged(
     provider: str = "anthropic",
     model: str | None = None,
     effort: str | None = None,
+    keep_register: bool = False,
 ) -> dict[int, str]:
     """Ét kald til TRANSLATE_MODEL med de flagede replikker og 2 nabolinjer på hver side. Returnerer rettelser.
 
@@ -289,7 +296,10 @@ def fix_flagged(
         {"lines": lines}, ensure_ascii=False
     )
     model = model or cfg.translate_model
-    system = FIX_PROMPT.format(max_chars=min(40, cfg.max_line_chars)) + (f"\n\n{extra}" if extra else "")
+    system = FIX_PROMPT.format(max_chars=min(40, cfg.max_line_chars))
+    if keep_register:  # kun oversaet-test --ekstra register
+        system += "\n" + FIX_REGISTER_RULE
+    system += f"\n\n{extra}" if extra else ""
     reply = None
     try:
         if provider != "anthropic":

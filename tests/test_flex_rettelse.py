@@ -165,3 +165,35 @@ def test_fix_round_with_anthropic_uses_the_schema_as_in_production(tmp_path, cap
     assert code == 0 and read_file(out)[2].text == "Ting 3 er kort."
     assert fake.requests[1]["output_config"]["format"]["type"] == "json_schema"
     assert "Rettelsesrunde: 1 af 1 flagede replikker rettet" in capsys.readouterr().out
+
+
+# --- 7.12.2026: --ekstra navne og register (efter blindtesten på Snatch) ---------------------------------
+def test_extra_navne_keeps_nicknames_in_the_glossary_prompt_only_when_asked(tmp_path):
+    from oversaetter import ordliste
+
+    assert ordliste.prompt() == ordliste.PROMPT and "would otherwise miss the point" in ordliste.PROMPT
+    kept = ordliste.prompt(True)
+    assert "CALLED BY" in kept and "would otherwise miss the point" not in kept
+    seen = []
+
+    def ask(system, user, schema):
+        seen.append(system)
+        raise RuntimeError("stop")
+
+    ordliste.build(ask, ["Hello Dutch."], None, None, keep_nicknames=True)
+    ordliste.build(ask, ["Hello Dutch."], None, None)
+    assert "CALLED BY" in seen[0] and "CALLED BY" not in seen[1]
+
+
+def test_extra_register_adds_the_rule_to_the_fix_round_only_when_asked(tmp_path, capsys):
+    from oversaetter.direct import FIX_REGISTER_RULE
+
+    for extras, wanted in ((("register",), True), ((), False)):
+        en, out = write_long(tmp_path, 60), str(tmp_path / f"ud{int(wanted)}.srt")
+        fake, clock = FakeProvider("gemini", answer), FakeClock()
+        code = run_translate_test(
+            cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, fix_round=True, extras=extras
+        )
+        assert code == 0
+        fix_calls = [r for r in fake.requests if r["messages"][-1]["content"].startswith("Fix only")]
+        assert fix_calls and (FIX_REGISTER_RULE in fix_calls[0]["messages"][0]["content"]) is wanted

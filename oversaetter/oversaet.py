@@ -512,6 +512,131 @@ class BatchApi:
         log.info("Batch %s: %d svar hentet (%d lykkedes)", batch_id, len(items), len(outcome.replies))
 
 
+GEMINI_BATCH_DONE = ("completed", "failed", "expired", "cancelled")
+
+
+class GeminiBatchApi:
+    """oversaet-test --batch-api med Gemini: bidderne sendes som én batch hos Google (halv pris, kun testtilstanden).
+
+    Bruger Googles OpenAI-kompatible batch: en JSONL-fil uploades (files.create, purpose "batch"), batches.create
+    starter jobbet, og batches.retrieve spørges hvert `poll` sekund. Googles mål er svar inden for 24 timer, men
+    oftest hurtigere. Er batchen ikke færdig efter `timeout_minutes`, aflyses den, og resten oversættes direkte.
+    Samme grænseflade som BatchApi: run(requests) med {"custom_id", "params"} -> BatchOutcome.
+    """
+
+    batch_id = None  # --batch-id findes kun for Anthropic
+
+    def __init__(
+        self,
+        client,
+        timeout_minutes: float = 90,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        poll=30.0,
+        log_every=300.0,
+        call_timeout=60.0,
+    ):
+        self.client, self.timeout = client, max(0.0, timeout_minutes * 60)
+        self.sleep, self.clock, self.poll, self.log_every = sleep, clock, poll, log_every
+        self.call_timeout = call_timeout
+
+    def run(self, requests: list[dict]) -> BatchOutcome:
+        outcome = BatchOutcome()
+        if not requests:
+            return outcome
+        started = self.clock()
+        lines = [
+            json.dumps(
+                {"custom_id": r["custom_id"], "method": "POST", "url": "/v1/chat/completions", "body": r["params"]},
+                ensure_ascii=False,
+            )
+            for r in requests
+        ]
+        try:
+            upload = self.client.files.create(
+                file=("oversaet-test.jsonl", ("\n".join(lines) + "\n").encode()), purpose="batch"
+            )
+            batch = self.client.batches.create(
+                input_file_id=upload.id, endpoint="/v1/chat/completions", completion_window="24h"
+            )
+        except Exception as e:
+            why = f"batchen kunne ikke sendes ({type(e).__name__})"
+            log.error("Googles batch kunne ikke sendes (%s: %s) - oversætter direkte", type(e).__name__, str(e)[:300])
+            outcome.problems = {r["custom_id"]: why for r in requests}
+            outcome.seconds = self.clock() - started
+            return outcome
+        batch_id, status = batch.id, str(getattr(batch, "status", ""))
+        log.info("Googles batch %s sendt med %d bidder - spørger hvert %g. sekund", batch_id, len(requests), self.poll)
+        next_log = started + self.log_every
+        while status not in GEMINI_BATCH_DONE:
+            if self.clock() - started >= self.timeout:
+                log.warning(
+                    "Googles batch %s er ikke færdig efter %s (--batch-timeout) - aflyser den og oversætter direkte",
+                    batch_id,
+                    _duration(self.clock() - started),
+                )
+                outcome.canceled = True
+                try:
+                    batch = self.client.batches.cancel(batch_id)
+                except Exception as e:
+                    log.error("Kunne ikke aflyse Googles batch %s (%s: %s)", batch_id, type(e).__name__, str(e)[:200])
+                break
+            self.sleep(self.poll)
+            try:
+                batch = call_with_timeout(self.client.batches.retrieve, self.call_timeout, batch_id)
+                status = str(getattr(batch, "status", ""))
+                counts = getattr(batch, "request_counts", None)
+                log.info(
+                    "Googles batch %s: status %s (færdige %d, fejlet %d af %d)",
+                    batch_id,
+                    status,
+                    _int(counts, "completed"),
+                    _int(counts, "failed"),
+                    _int(counts, "total"),
+                )
+            except Exception as e:
+                log.warning("Kunne ikke spørge til Googles batch %s (%s: %s)", batch_id, type(e).__name__, str(e)[:200])
+            if self.clock() >= next_log:
+                next_log += self.log_every
+                log.info("Venter stadig på Googles batch %s: %s ventet", batch_id, _duration(self.clock() - started))
+        log.info("Googles batch %s: %s efter %s", batch_id, status or "?", _duration(self.clock() - started))
+        self._results(batch, outcome)
+        for r in requests:
+            if r["custom_id"] not in outcome.replies and r["custom_id"] not in outcome.problems:
+                outcome.problems[r["custom_id"]] = f"manglede i Googles batch (status {status or '?'})"
+        outcome.seconds = self.clock() - started
+        return outcome
+
+    def _results(self, batch, outcome: BatchOutcome) -> None:
+        from openai.types.chat import ChatCompletion
+
+        for name in ("output_file_id", "error_file_id"):
+            file_id = getattr(batch, name, None)
+            if not file_id:
+                continue
+            try:
+                text = self.client.files.content(file_id).text
+            except Exception as e:
+                log.error("Kunne ikke hente %s fra Googles batch (%s: %s)", name, type(e).__name__, str(e)[:200])
+                continue
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                    cid = str(item.get("custom_id") or item.get("key") or "")
+                    response = item.get("response") or {}
+                    body = response.get("body", response) if isinstance(response, dict) else {}
+                    if isinstance(body, dict) and body.get("choices"):
+                        outcome.replies[cid] = openai_reply(ChatCompletion.model_validate(body))
+                    else:
+                        error = item.get("error") or (body.get("error") if isinstance(body, dict) else None)
+                        outcome.problems[cid] = f"fejl i Googles batch: {str(error or line)[:200]}"
+                except Exception as e:
+                    log.warning("Kunne ikke læse en linje fra Googles batch (%s): %s", type(e).__name__, line[:300])
+        log.info("Googles batch: %d svar hentet", len(outcome.replies))
+
+
 # --- klienter ------------------------------------------------------------------------------------------
 def make_client(provider: str, cfg: Config):
     """Opret klienten til provideren. Rejser KeyMissing med en dansk besked, hvis nøglefilen mangler."""
@@ -578,6 +703,19 @@ def anthropic_reply(response) -> Reply:
     )
 
 
+def chat_params(provider: str, model: str, effort: str | None, system: str, user: str) -> dict:
+    """Parametrene til chat.completions.create - de samme i et direkte kald og i Googles batch."""
+    params = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "response_format": {"type": "json_object"},
+        "temperature": TEMPERATURE,
+    }
+    if provider == "gemini" and effort:
+        params["reasoning_effort"] = effort
+    return params
+
+
 def ask_model(
     provider: str,
     client,
@@ -592,16 +730,12 @@ def ask_model(
     if provider == "anthropic":
         return anthropic_reply(client.messages.create(**anthropic_params(model, effort, system, user, schema, cache)))
 
-    kwargs = {}
-    if provider == "gemini" and effort:
-        kwargs["reasoning_effort"] = effort
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        response_format={"type": "json_object"},
-        temperature=TEMPERATURE,
-        **kwargs,
-    )
+    response = client.chat.completions.create(**chat_params(provider, model, effort, system, user))
+    return openai_reply(response)
+
+
+def openai_reply(response) -> Reply:
+    """Et chat.completions-svar (OpenAI-kompatibelt: Gemini/DeepSeek, direkte eller fra Googles batch) som Reply."""
     usage = getattr(response, "usage", None)
     inp, visible = _int(usage, "prompt_tokens"), _int(usage, "completion_tokens")
     out = max(visible, _int(usage, "total_tokens") - inp)  # tænke-tokens tælles ikke altid med i completion_tokens
@@ -1177,7 +1311,12 @@ def translate_all(
             end = min(n, start + size)
             pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
             user = build_user(en, da, start, end, pairs, notes)
-            requests.append({"custom_id": str(k), "params": anthropic_params(model, effort, system, user, None, cache)})
+            params = (
+                anthropic_params(model, effort, system, user, None, cache)
+                if provider == "anthropic"
+                else chat_params(provider, model, effort, system, user)
+            )
+            requests.append({"custom_id": str(k), "params": params})
         stats.sent = len(requests)
         stats.reused = bool(batch_api.batch_id)
         if not stats.reused:
@@ -1282,7 +1421,8 @@ def run_translate_test(
 ) -> int:
     """show_context (--vis-kontekst): filmkonteksten og ordlisten (termer og tiltaler) skrives øverst i rapporten.
 
-    batch_api (--batch-api, kun anthropic): bid 2 og frem sendes som én Message Batch (50 % rabat); batch_timeout
+    batch_api (--batch-api, anthropic og gemini): bid 2 og frem sendes som én batch (50 % rabat) - Anthropics Message
+    Batches eller Googles OpenAI-kompatible batch (GeminiBatchApi, 7.12.2026); batch_timeout
     (--batch-timeout) er minutter, før batchen aflyses, og resten oversættes direkte.
     batch_id (--batch-id, kun anthropic): send ingen batch, men hent svarene for bid 2 og frem fra en eksisterende
     batch (fx en, der allerede er betalt); bidder, der mangler eller fejler, oversættes direkte som ved --batch-api.
@@ -1306,10 +1446,12 @@ def run_translate_test(
     if batch_api and batch_id:
         log.error("Brug enten --batch-api (send en ny batch) eller --batch-id (hent en eksisterende), ikke begge")
         return 2
-    if (batch_api or batch_id) and provider != "anthropic":
+    if batch_id and provider != "anthropic" or batch_api and provider not in ("anthropic", "gemini"):
         flag = "--batch-api" if batch_api else "--batch-id"
         log.error(
-            "%s virker kun med --provider anthropic (Anthropics Message Batches), ikke %s - kør uden %s",
+            "%s virker kun med --provider anthropic (Anthropics Message Batches)"
+            + (" eller gemini (Googles batch)" if flag == "--batch-api" else "")
+            + ", ikke %s - kør uden %s",
             flag,
             provider,
             flag,
@@ -1348,6 +1490,7 @@ def run_translate_test(
         log.warning("--effort bruges ikke hos DeepSeek og ignoreres")
         effort = None
     tier = None
+    raw_client = client  # Googles batch bruger klienten uden takst-indpakning
     if service_tier:
         client = tier = TierClient(client, service_tier)
     price_factor = FLEX_FACTOR if service_tier == "flex" else 1.0
@@ -1421,7 +1564,9 @@ def run_translate_test(
             cache=cache,
             notes=notes,
             batch_api=(
-                BatchApi(client, batch_timeout, sleep=sleep, clock=clock, batch_id=batch_id)
+                GeminiBatchApi(raw_client, batch_timeout, sleep=sleep, clock=clock)
+                if batch_api and provider == "gemini"
+                else BatchApi(client, batch_timeout, sleep=sleep, clock=clock, batch_id=batch_id)
                 if batch_api or batch_id
                 else None
             ),

@@ -61,6 +61,50 @@ def test_tier_client_adds_the_service_tier_and_remembers_the_answer():
     assert fake.requests[0]["service_tier"] == "flex" and tier.seen == {"flex"}
 
 
+class RawProvider(FakeProvider):
+    """Som den rigtige klient: with_raw_response giver svarhoveder, og parse() giver selve svaret."""
+
+    def __init__(self, tiers, respond=translations):
+        super().__init__("gemini", respond)
+        self.tiers = list(tiers)
+        plain = self.create
+
+        def raw_create(**kwargs):
+            headers = {"x-gemini-service-tier": self.tiers.pop(0)} if self.tiers else {}
+            return SimpleNamespace(headers=headers, parse=lambda: plain(**kwargs))
+
+        self.chat.completions = SimpleNamespace(create=plain, with_raw_response=SimpleNamespace(create=raw_create))
+
+
+def test_tier_client_reads_the_tier_from_the_response_header():
+    fake = RawProvider(["flex"], lambda k: "{}")
+    tier = TierClient(fake, "flex")
+    ask_model("gemini", tier, MODEL, "low", "s", "u")
+    assert fake.requests[0]["service_tier"] == "flex"
+    assert (tier.seen, tier.calls, tier.said(), tier.mismatch()) == ({"flex"}, 1, "flex i 1 af 1 svar", False)
+
+
+def test_report_shows_the_header_and_warns_when_google_used_another_tier(tmp_path, capsys):
+    en, out = write_long(tmp_path, 60), str(tmp_path / "ud.srt")
+    fake, clock = RawProvider(["flex", "standard"]), FakeClock()
+    assert (
+        run_translate_test(cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, service_tier="flex") == 0
+    )
+    report = capsys.readouterr().out
+    assert "Google svarede: flex i 1 af 2 svar, standard i 1 af 2 svar" in report
+    assert "OBS: Google brugte en anden takst end flex" in report
+
+
+def test_report_has_no_warning_when_all_answers_are_flex(tmp_path, capsys):
+    en, out = write_long(tmp_path, 60), str(tmp_path / "ud.srt")
+    fake, clock = RawProvider(["flex", "flex"]), FakeClock()
+    assert (
+        run_translate_test(cfg(), en, out, "gemini", MODEL, "low", client=fake, clock=clock, service_tier="flex") == 0
+    )
+    report = capsys.readouterr().out
+    assert "Google svarede: flex i 2 af 2 svar" in report and "OBS: Google brugte" not in report
+
+
 def test_flex_run_reports_half_price(tmp_path, capsys):
     en, out = write_long(tmp_path, 60), str(tmp_path / "ud.srt")
     fake, clock = FakeProvider("gemini", translations, inp=1_000_000, out=100_000), FakeClock()
@@ -70,7 +114,7 @@ def test_flex_run_reports_half_price(tmp_path, capsys):
     report = capsys.readouterr().out
     # 2 kald a (1.000.000*1,5 + 100.000*7,5) / 1e6 = 2,25 -> 4,5 -> halv pris 2,25
     assert "Pris: 2.2500 USD" in report
-    assert "Takst: flex (prisen er regnet med 50% af listeprisen); Google svarede: ikke oplyst i svarene" in report
+    assert "Takst: flex (prisen er regnet med 50% af listeprisen); Google svarede: ikke oplyst (hverken" in report
     assert "takst flex" in report
 
 

@@ -72,6 +72,24 @@ If "previous_glossary" is given (earlier episodes of the same series), keep its 
 Reply ONLY with JSON {{"terms":[{{"en":"..","da":"..","note":".."}}],"address":[{{"who":"..","to":"..",\
 "form":"du"}}],"tone":".."}}."""
 
+# oversaet-test --ekstra navne (7.12.2026, efter blindtesten på Snatch): øgenavne, som en person kaldes, er navne.
+NICKNAME_OLD = (
+    "Nicknames and epithets with a meaning are translated when a Danish viewer would otherwise miss the point. "
+)
+NICKNAME_KEEP = (
+    "A nickname or alias that a character is CALLED BY works as that character's name: the viewer hears it on the "
+    'audio, so it stays unchanged (da = en, note "nickname, keep") even when it is an ordinary English word or has '
+    "a meaning - e.g. a man called Dutch, Fast Eddie, Mad Dog Murphy, Big Mike, the Kid, Sonny the Knife. Never "
+    "translate such a name and never turn it into a nationality or an adjective. Only a mocking epithet that is "
+    'NOT what the character is called (e.g. somebody is described once as "the idiot") is translated. '
+)
+
+
+def prompt(keep_nicknames: bool = False) -> str:
+    """Ordlistens instruks. keep_nicknames: øgenavne, en person kaldes, beholdes på engelsk (kun oversaet-test)."""
+    return PROMPT.replace(NICKNAME_OLD, NICKNAME_KEEP) if keep_nicknames else PROMPT
+
+
 # GLOSSARY_REUSE (6.12.2026): senere afsnit af en serie, der allerede har en ordliste. Lægges efter PROMPT.
 UPDATE_RULE = """This is a later episode of a series that already has a glossary ("previous_glossary"). The \
 translators keep using previous_glossary unchanged, so return ONLY what is new in this episode: "terms" and \
@@ -220,6 +238,7 @@ def build(
     speakers: list[str] | None = None,
     notes: list[str] | None = None,
     names: set[str] | None = None,
+    keep_nicknames: bool = False,
 ) -> Wordlist | None:
     """Lav ordlisten med ét kald. ask(system, user, schema) -> Reply. Returnerer None (med en WARNING) ved fejl.
 
@@ -253,7 +272,8 @@ def build(
         parts.append("English subtitles (one cue per line):\n" + english_text(en))
     user = "\n\n".join(parts)
     try:
-        reply = ask(PROMPT + "\n\n" + UPDATE_RULE if update else PROMPT, user, SCHEMA)
+        base = prompt(keep_nicknames)
+        reply = ask(base + "\n\n" + UPDATE_RULE if update else base, user, SCHEMA)
     except Exception as e:  # timeout, netværk, API-fejl
         log.warning("Ordlisten kunne ikke laves (%s: %s) - oversætter uden ordliste", type(e).__name__, str(e)[:200])
         return None

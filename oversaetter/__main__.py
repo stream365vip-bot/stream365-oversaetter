@@ -195,7 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument(
         "--ekstra",
         default="",
-        help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen)",
+        help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen), "
+        "navne (ordlisten beholder øgenavne, en person kaldes), register (rettelsesrunden må ikke tæmme sproget)",
     )
     o.add_argument(
         "--service-tier",

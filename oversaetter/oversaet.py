@@ -173,7 +173,7 @@ THINK_FIRST = (
 
 
 # Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
-EXTRAS = ("think", "idiom", "examples", "nothink")
+EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register")
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
 IDIOM_RULE = """Idiomatic Danish - critical rule
@@ -206,6 +206,8 @@ def build_system(
 
     extras (kun oversaet-test --ekstra): "idiom" = reglen mod ordret oversættelse, "examples" = kontrasteksempler,
     "think" = Anthropics tænk-linje som allersidste linje, "nothink" = uden THINK_FIRST til Gemini/DeepSeek.
+    "navne" (ordlisten: øgenavne, en person kaldes, beholdes) og "register" (rettelsesrunden må ikke tæmme sproget)
+    ændrer ikke denne instruks.
     """
     parts = [SYSTEM_PROMPT_V4 if version == "v4" else SYSTEM_PROMPT]
     if version == "v4" and provider in ("deepseek", "gemini") and "nothink" not in extras:
@@ -837,6 +839,7 @@ def make_glossary(
     notes: list[str] | None = None,
     reuse: bool = False,
     batch_api: BatchApi | None = None,
+    keep_nicknames: bool = False,
 ) -> ordliste.Wordlist | None:
     """Ordlisten pr. film med ét kald til samme model som oversættelsen. None (med en WARNING) ved fejl.
 
@@ -879,7 +882,9 @@ def make_glossary(
         else:
             on_usage(model, inp, out, 0, 0)
 
-    wl = ordliste.build(ask, en, context, previous, usage, speakers, notes, find_names(en) if reuse else None)
+    wl = ordliste.build(
+        ask, en, context, previous, usage, speakers, notes, find_names(en) if reuse else None, keep_nicknames
+    )
     if blocked:  # trin B8: kontoen er afvist - stop titlen i stedet for at oversætte uden ordliste
         raise blocked[0]
     if wl is not None:
@@ -1339,6 +1344,7 @@ def run_translate_test(
                 None,
                 hi_result.speakers,
                 hi_result.notes,
+                keep_nicknames="navne" in extras,
                 batch_api=(
                     BatchApi(
                         client,
@@ -1424,6 +1430,7 @@ def run_translate_test(
                 provider=provider,
                 model=model,
                 effort=effort,
+                keep_register="register" in extras,
             )
         except AccountBlocked as e:
             log.error("%s - rettelsesrunden blev ikke kørt", e.reason)

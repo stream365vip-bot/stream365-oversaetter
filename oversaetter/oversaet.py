@@ -30,7 +30,7 @@ from .checks import (
     only_filler,
     plain,
 )
-from .config import BATCH_FACTOR, FLEX_FACTOR, Config, model_price, read_key
+from .config import BATCH_FACTOR, CACHE_WRITE_FACTOR, FLEX_FACTOR, MODEL_PRICES, Config, model_price, read_key
 from .deadline import call_with_timeout
 from .konto import AccountBlocked, account_problem
 from .srt import Cue, read_file, write_file_atomic
@@ -173,7 +173,7 @@ THINK_FIRST = (
 
 
 # Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
-EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register")
+EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register", "direkte", "cache1h", "alt-batch")
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
 IDIOM_RULE = """Idiomatic Danish - critical rule
@@ -197,6 +197,9 @@ These show the principle. They are not fixed translations.
 "Du aner ikke, hvad du er oppe imod."
 "I'm not buying it." Literal: "Jeg køber det ikke." Natural: "Den hopper jeg ikke på."
 </examples>"""
+
+
+DIRECT_LINE = "Answer directly without deliberating."
 
 
 def build_system(
@@ -223,6 +226,8 @@ def build_system(
         parts.append(block)
     if "think" in extras:
         parts.append(THINK_LINE)
+    if "direkte" in extras:  # 8.12.2026: Anthropics forslag til mindre tænkning end effort low
+        parts.append(DIRECT_LINE)
     return "\n\n".join(parts)
 
 
@@ -257,7 +262,7 @@ class Reply:
     cache_read: int = 0  # tokens læst fra prompt-cachen (10 % af inputprisen)
     cache_write: int = 0  # tokens skrevet til prompt-cachen (125 % af inputprisen)
     thinking: bool = False  # svaret havde en tænkeblok (tænkningen er skjult, men tæller som tokens ud)
-    think_tokens: int = 0  # tænke-tokens, når udbyderen oplyser dem (Gemini/OpenAI-formatet); er talt med i output
+    think_tokens: int = 0  # tænke-tokens, når udbyderen oplyser dem (også Anthropic fra 8.12.2026); talt med i output
 
 
 @dataclass
@@ -292,6 +297,7 @@ class BatchStats:
     output_tokens: int = 0
     cache_read: int = 0
     cache_write: int = 0
+    think_tokens: int = 0  # 8.12.2026: tænke-tokens i batchens svar (tæller med i output_tokens)
 
 
 class BatchGone(Exception):
@@ -714,10 +720,11 @@ def _int(obj, name: str) -> int:
 
 
 def anthropic_params(
-    model: str, effort: str | None, system: str, user: str, schema: dict | None = None, cache: bool = False
+    model: str, effort: str | None, system: str, user: str, schema: dict | None = None, cache: bool | str = False
 ) -> dict:
     """Parametrene til messages.create - de samme i et direkte kald og i en Message Batch."""
-    sys_param = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}] if cache else system
+    control = {"type": "ephemeral", "ttl": "1h"} if cache == "1h" else {"type": "ephemeral"}  # 1h: --ekstra cache1h
+    sys_param = [{"type": "text", "text": system, "cache_control": control}] if cache else system
     return {
         "model": model,
         "max_tokens": MAX_TOKENS,
@@ -736,6 +743,7 @@ def anthropic_reply(response) -> Reply:
     text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), "")
     stop = getattr(response, "stop_reason", None)
     thinking = any(getattr(b, "type", "") == "thinking" for b in getattr(response, "content", []))
+    think = _int(getattr(usage, "output_tokens_details", None), "thinking_tokens")  # 8.12.2026: tænkning betales
     return Reply(
         text,
         _int(usage, "input_tokens"),
@@ -744,6 +752,7 @@ def anthropic_reply(response) -> Reply:
         _int(usage, "cache_read_input_tokens"),
         _int(usage, "cache_creation_input_tokens"),
         thinking,
+        think_tokens=think,
     )
 
 
@@ -1156,6 +1165,7 @@ def translate_all(
     cache: bool | None = None,
     notes: list[str] | None = None,
     batch_api: BatchApi | None = None,
+    first_direct: bool = True,
 ) -> TranslateResult:
     """Oversæt alle replikker i bidder.
 
@@ -1346,8 +1356,11 @@ def translate_all(
         """
         nonlocal deadline
         stats = result.batch = BatchStats()
-        one_batch(1, starts[0])
-        rest = list(enumerate(starts, start=1))[1:]
+        if first_direct:
+            one_batch(1, starts[0])
+            rest = list(enumerate(starts, start=1))[1:]
+        else:  # oversaet-test --ekstra alt-batch (8.12.2026): også bid 1 i batchen
+            rest = list(enumerate(starts, start=1))
         if not rest or stop.is_set():
             return rest
         requests = []
@@ -1365,7 +1378,9 @@ def translate_all(
         stats.reused = bool(batch_api.batch_id)
         if not stats.reused:
             result.calls += len(requests)
-            log.info("Sender bid 2-%d (replik %d-%d) som én batch med %s", len(starts), rest[0][1] + 1, n, model)
+            log.info(
+                "Sender bid %d-%d (replik %d-%d) som én batch med %s", rest[0][0], len(starts), rest[0][1] + 1, n, model
+            )
         outcome = batch_api.run(requests)
         if stats.reused and not batch_api.batch_id:  # den gemte batch kunne ikke bruges - en ny er sendt
             stats.reused = False
@@ -1384,6 +1399,7 @@ def translate_all(
                 stats.output_tokens += reply.output_tokens
                 stats.cache_read += reply.cache_read
                 stats.cache_write += reply.cache_write
+                stats.think_tokens += reply.think_tokens
                 found, problems, _ = check(reply, start, end)
                 if not problems:
                     keep(found)
@@ -1460,6 +1476,8 @@ def run_translate_test(
     sleep=time.sleep,
     batch_id: str | None = None,
     extras: tuple[str, ...] = (),
+    glossary_model: str | None = None,
+    glossary_effort: str | None = None,
     service_tier: str | None = None,
     fix_round: bool = False,
 ) -> int:
@@ -1549,6 +1567,8 @@ def run_translate_test(
         switches += f", batch-id {batch_id}"
     if extras:
         switches += f", ekstra {'+'.join(extras)}"
+    if glossary_model:
+        switches += f", ordliste med {glossary_model}" + (f" ({glossary_effort})" if glossary_effort else "")
     if service_tier:
         switches += f", takst {service_tier}"
     if fix_round:
@@ -1571,8 +1591,8 @@ def run_translate_test(
             wordlist = make_glossary(
                 provider,
                 client,
-                model,
-                effort,
+                glossary_model or model,
+                glossary_effort or effort,
                 en,
                 ctx_text,
                 None,
@@ -1605,8 +1625,9 @@ def run_translate_test(
             system=system,
             parallel=parallel,
             empty_ok=filler_positions(en, prompt),
-            cache=cache,
+            cache="1h" if cache and "cache1h" in extras else cache,
             notes=notes,
+            first_direct="alt-batch" not in extras,
             batch_api=(
                 GeminiBatchApi(getattr(raw_client, "api_key", ""), batch_timeout, sleep=sleep, clock=clock)
                 if batch_api and provider == "gemini"
@@ -1733,6 +1754,12 @@ def run_translate_test(
             + (" - allerede betalt i den hentede batch" if bs.reused else ""),
             "Pris direkte: " + ("pris ukendt" if direct_cost is None else f"{direct_cost:.4f} USD"),
         ]
+    if cost is not None and "cache1h" in extras and cache:  # 1-times cache-skrivning koster 2x inputpris, ikke 1,25x
+        price_in = (MODEL_PRICES.get(model) or (0.0, 0.0))[0]
+        writes = res.cache_write * price_factor + (bs.cache_write * BATCH_FACTOR if bs is not None else 0)
+        extra_1h = writes * price_in * (2.0 - CACHE_WRITE_FACTOR) / 1_000_000
+        cost += extra_1h
+        batch_lines.append(f"Cache 1 time: skrivning regnet til 2x inputpris (+{extra_1h:.4f} USD i prisen)")
     if glossary_batched:
         cost = None if cost is None or wordlist.cost is None else cost + wordlist.cost
     if fix_lines and fix_cost:  # rettelsesrunden tæller med i den samlede pris
@@ -1796,7 +1823,11 @@ def run_translate_test(
                 if extras and provider == "anthropic"
                 else []
             ),
-            *([f"Tænke-tokens: {res.think_tokens} af {outp} tokens ud"] if provider != "anthropic" else []),
+            *(
+                [f"Tænke-tokens: {res.think_tokens + (res.batch.think_tokens if res.batch else 0)} af {outp} tokens ud"]
+                if provider != "anthropic" or res.think_tokens or (res.batch and res.batch.think_tokens)
+                else []
+            ),
             "Pris: " + ("pris ukendt" if cost is None else f"{cost:.4f} USD"),
             *tier_line,
             *batch_lines,
@@ -1849,3 +1880,40 @@ def _test_context(cfg: Config, tmdb_id: str | None, http) -> str | None:
 
         http = httpx2.Client(timeout=httpx2.Timeout(60.0))
     return kontekst.for_tmdb_id(kontekst.Tmdb(cfg.tmdb_url, key, http), tmdb_id)
+
+
+def count_formats(da_path: str, client, model: str = "claude-opus-5-5", out=print) -> int:
+    """oversaet tael-format (8.12.2026): hvor mange tokens svaret fylder i tre formater (gratis: count_tokens).
+
+    Bruger en færdig dansk fil som svaret: nuværende JSON-liste, JSON-objekt {"nr": "tekst"} og linjer "nr|tekst",
+    plus den rene tekst. Viser, hvor meget indpakningen koster, før der bygges et nyt svarformat.
+    """
+    cues = read_file(da_path)
+    texts = [c.text.replace("\n", "\\n") for c in cues]
+    if not texts:
+        out(f"{da_path} har ingen replikker")
+        return 2
+    forms = {
+        "JSON-liste (i dag)": json.dumps(
+            {"lines": [{"i": k, "da": t} for k, t in enumerate(texts, 1)]}, ensure_ascii=False, separators=(",", ":")
+        ),
+        'JSON-objekt {"nr":"tekst"}': json.dumps(
+            {str(k): t for k, t in enumerate(texts, 1)}, ensure_ascii=False, separators=(",", ":")
+        ),
+        "linjer nr|tekst": "\n".join(f"{k}|{t}" for k, t in enumerate(texts, 1)),
+        "kun teksten": "\n".join(texts),
+    }
+
+    def tokens(text: str) -> int:
+        r = client.messages.count_tokens(model=model, messages=[{"role": "user", "content": text}])
+        return int(getattr(r, "input_tokens", 0))
+
+    base = tokens(".")
+    counts = {name: max(0, tokens(text) - base) for name, text in forms.items()}
+    first = counts["JSON-liste (i dag)"] or 1
+    out(f"Fil: {da_path} ({len(texts)} replikker), talt med {model} (count_tokens er gratis)")
+    for name, n in counts.items():
+        out(f"  {name:28s} {n:7d} tokens  {n / len(texts):5.1f} pr. replik  {100 * n / first:5.1f} %")
+    pure = counts["kun teksten"]
+    out(f"Indpakningen i dag: {first - pure} tokens = {100 * (first - pure) / first:.0f} % af det synlige svar")
+    return 0

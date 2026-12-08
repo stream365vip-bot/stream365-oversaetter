@@ -198,8 +198,12 @@ def main(argv: list[str] | None = None) -> int:
         "--ekstra",
         default="",
         help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen), "
-        "navne (ordlisten beholder øgenavne, en person kaldes), register (rettelsesrunden må ikke tæmme sproget)",
+        "navne (ordlisten beholder øgenavne, en person kaldes), register (rettelsesrunden må ikke tæmme sproget), "
+        "direkte (Opus: 'Answer directly without deliberating.'), cache1h (prompt-cache i 1 time), "
+        "alt-batch (også bid 1 i batchen)",
     )
+    o.add_argument("--ordliste-model", help="anden model til ordlisten, fx claude-haiku-5-5 (standard: --model)")
+    o.add_argument("--ordliste-effort", choices=("low", "medium", "high"), help="effort til --ordliste-model")
     o.add_argument(
         "--service-tier",
         choices=("flex", "priority"),
@@ -208,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument(
         "--rettelse", action="store_true", help="kør også driftens rettelsesrunde med samme model (koster et kald)"
     )
+    tf = sub.add_parser("tael-format", help="tæl gratis, hvor mange tokens svaret fylder i forskellige formater")
+    tf.add_argument("--da", required=True, help="færdig dansk .srt (fx et resultat fra oversaet-test)")
+    tf.add_argument("--model", default="claude-opus-5-5")
     g = sub.add_parser("glem", help="slet en films række i databasen, så den behandles forfra")
     g.add_argument("what", help='titel, TMDB-id eller nøgle, fx "Idiots", 12345 eller movie:12')
     g.add_argument(
@@ -221,6 +228,10 @@ def main(argv: list[str] | None = None) -> int:
         return forget(cfg, args.what, all_statuses=args.alle)
     if args.cmd == "test":
         return run_test(cfg, args.en, args.da, args.out)
+    if args.cmd == "tael-format":
+        from .oversaet import count_formats
+
+        return count_formats(args.da, make_client(cfg), args.model)
     if args.cmd == "oversaet-test":
         return run_translate_test(
             cfg,
@@ -243,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             extras=tuple(x.strip() for x in args.ekstra.split(",") if x.strip()),
             service_tier=args.service_tier,
             fix_round=args.rettelse,
+            glossary_model=args.ordliste_model,
+            glossary_effort=args.ordliste_effort,
         )
     from .runner import main as run_main
 

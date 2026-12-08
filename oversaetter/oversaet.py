@@ -935,13 +935,25 @@ def compact_system(system: str) -> str:
     return _JSON_RULE.sub(lambda _m: COMPACT_RULE, system)
 
 
+_POSITION = re.compile(r"^\{\\an\d\}")
+
+
+def restore_position(en: str, da: str) -> str:
+    """Sæt den engelske replik placeringskode (fx {\\an5} = midt på skærmen) foran den danske, hvis den mangler."""
+    m = _POSITION.match(en or "")
+    return m.group(0) + da if m and da and not _POSITION.match(da) else da
+
+
 def parse_compact(text: str) -> list:
     """Linjer "nr|tekst" som samme liste som parse_lines. En linje uden "nr|" hører til replikken før."""
     items: list[dict] = []
     for line in text.replace("\r\n", "\n").split("\n"):
         m = re.match(r"^\s*(\d+)\s*\|(.*)$", line)
         if m:
-            items.append({"i": int(m.group(1)), "da": m.group(2).strip()})
+            da = re.sub(r"\\+n", "\\n", m.group(2).strip())  # \\n og \\\\n er begge et linjeskift
+            if "\\" in _POSITION.sub("", da).replace("\\n", ""):  # set 8.12.2026: "chauffører\\still" - kør om
+                raise ValueError(f"replik {m.group(1)} har en ukendt kode med \\ ({da[:40]})")
+            items.append({"i": int(m.group(1)), "da": da})
         elif line.strip() and items and not line.strip().startswith("```"):
             items[-1]["da"] += "\n" + line.strip()
     if not items:
@@ -1486,6 +1498,8 @@ def translate_all(
         if da[p] is None:
             da[p] = en[p]
             fallback.add(p)
+    if compact:  # 8.12.2026: i nr|tekst-formatet tabte Opus {\an5} på ca. 10 % af replikkerne - sæt dem på igen
+        da = [restore_position(en[p], t) if t is not None else None for p, t in enumerate(da)]
     result.da = [t if t is not None else en[p] for p, t in enumerate(da)]
     result.fallback = sorted(fallback)
     return result

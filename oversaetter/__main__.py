@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen), "
         "navne (ordlisten beholder øgenavne, en person kaldes), register (rettelsesrunden må ikke tæmme sproget), "
         "direkte (Opus: 'Answer directly without deliberating.'), cache1h (prompt-cache i 1 time), "
-        "alt-batch (også bid 1 i batchen)",
+        "alt-batch (også bid 1 i batchen), kompakt (svar som linjer nr|tekst i stedet for JSON)",
     )
     o.add_argument("--ordliste-model", help="anden model til ordlisten, fx claude-haiku-5-5 (standard: --model)")
     o.add_argument("--ordliste-effort", choices=("low", "medium", "high"), help="effort til --ordliste-model")

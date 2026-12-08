@@ -114,3 +114,34 @@ def test_count_formats(tmp_path):
     assert count_formats(str(da), Counter(), out=lines.append) == 0
     text = "\n".join(lines)
     assert "JSON-liste (i dag)" in text and "linjer nr|tekst" in text and "Indpakningen i dag:" in text
+
+
+def test_kompakt_answers_as_number_pipe_text(tmp_path, capsys):
+    from oversaetter.oversaet import COMPACT_RULE
+    from tests.test_oversaet import FakeProvider, request_payload
+
+    def answer(kwargs):
+        assert "format" not in kwargs["output_config"]  # intet JSON-skema
+        system = kwargs["system"]
+        text = system if isinstance(system, str) else "".join(b["text"] for b in system)
+        assert COMPACT_RULE in text and "<number>|<Danish text>" in kwargs["messages"][0]["content"]
+        return "\n".join(f"{x['i']}|Dansk {x['i']}" for x in request_payload(kwargs)["lines"])
+
+    en, out = write_long(tmp_path, 120), str(tmp_path / "ud.srt")
+    fake = FakeProvider("anthropic", answer)
+    code = run_translate_test(
+        cfg(prompt_cache=True), en, out, "anthropic", "claude-opus-5-5", client=fake, extras=("kompakt",)
+    )
+    assert code == 0
+    report = capsys.readouterr().out
+    assert "Faldt tilbage til engelsk: 0" in report and "ekstra kompakt" in report
+    assert "Dansk 120" in open(out).read()
+
+
+def test_kompakt_only_for_anthropic(tmp_path):
+    from tests.test_oversaet import FakeProvider
+
+    en = write_long(tmp_path, 10)
+    fake = FakeProvider("gemini", translations)
+    code = run_translate_test(cfg(), en, str(tmp_path / "u.srt"), "gemini", "m", client=fake, extras=("kompakt",))
+    assert code == 2 and fake.requests == []

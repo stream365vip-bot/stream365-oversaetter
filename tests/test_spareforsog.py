@@ -145,3 +145,24 @@ def test_kompakt_only_for_anthropic(tmp_path):
     fake = FakeProvider("gemini", translations)
     code = run_translate_test(cfg(), en, str(tmp_path / "u.srt"), "gemini", "m", client=fake, extras=("kompakt",))
     assert code == 2 and fake.requests == []
+
+
+def test_kompakt_restores_position_tags_and_rejects_unknown_codes(tmp_path):
+    import pytest
+
+    from oversaetter.oversaet import parse_compact, restore_position, translate_all
+    from tests.test_oversaet import FakeProvider, request_payload
+
+    assert restore_position("{\\an5}Hi", "Hej") == "{\\an5}Hej"
+    assert restore_position("{\\an5}Hi", "{\\an5}Hej") == "{\\an5}Hej" and restore_position("Hi", "Hej") == "Hej"
+    assert parse_compact("1|{\\an5}A\\\\nB")[0]["da"] == "{\\an5}A\nB"
+    with pytest.raises(ValueError):
+        parse_compact("1|To nye chauffører\\still at")
+
+    def answer(kwargs):  # Opus taber placeringskoden
+        return "\n".join(f"{x['i']}|Dansk {x['i']}" for x in request_payload(kwargs)["lines"])
+
+    en = [f"{{\\an5}}Line {i}" if i % 2 else f"Line {i}" for i in range(1, 11)]
+    fake = FakeProvider("anthropic", answer)
+    res = translate_all(en, "anthropic", fake, "claude-opus-5-5", "low", 50, 60.0, compact=True)
+    assert res.da[0] == "{\\an5}Dansk 1" and res.da[1] == "Dansk 2"

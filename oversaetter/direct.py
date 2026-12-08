@@ -37,6 +37,7 @@ from .oversaet import (
     BatchStats,
     ask_model,
     build_system,
+    compact_system,
     drop_empty,
     filler_positions,
     make_glossary,
@@ -504,6 +505,13 @@ class DirectTranslator:
         )
         en = [c.text for c in en_cues]
         outcome = DirectOutcome(ok=False, model=cfg.translate_model, lines=len(en_cues), en_hi=en_hi)
+        if cfg.glossary:
+            log.info(
+                "Svarformat %s, ordliste med %s (effort %s)",
+                "kompakt (nr|tekst)" if cfg.compact_format else "JSON",
+                cfg.glossary_model.strip() or cfg.translate_model,
+                cfg.glossary_effort.strip() or cfg.translate_effort,
+            )
         if cfg.switches() != Config().switches():
             outcome.switches = cfg.switches()
             log.info("Kontakter for %s: %s", cand.title, outcome.switches)
@@ -519,8 +527,8 @@ class DirectTranslator:
             wordlist = make_glossary(
                 "anthropic",
                 self.client,
-                cfg.translate_model,
-                cfg.translate_effort,
+                cfg.glossary_model.strip() or cfg.translate_model,
+                cfg.glossary_effort.strip() or cfg.translate_effort,
                 en,
                 context,
                 previous,
@@ -537,6 +545,8 @@ class DirectTranslator:
             outcome.glossary = wordlist
             outcome.glossary_terms = len(wordlist.terms) if wordlist is not None else None
         system = build_system(cfg.prompt_version, "anthropic", context, wordlist)
+        if cfg.compact_format:  # 8.12.2026: svar som "nr|tekst" i stedet for JSON (kombination A)
+            system = compact_system(system)
         res = translate_all(
             en,
             "anthropic",
@@ -555,6 +565,7 @@ class DirectTranslator:
             cache=cfg.prompt_cache,
             notes=speaker_notes(hi_result, cfg.prompt_version),
             batch_api=batch_api,
+            compact=cfg.compact_format,
         )
         if batch_api is not None and self.batch_ids is not None:
             self.batch_ids.save(cand.key, None)  # svarene er hentet (eller opgivet)

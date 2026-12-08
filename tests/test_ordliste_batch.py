@@ -129,7 +129,7 @@ def test_episode_gets_the_glossary_from_a_batch(arr, tmp_path, caplog):
 def test_movie_gets_the_glossary_directly(arr, tmp_path):
     long_movie(arr)
     clock, claude = Clock(), SmartClaude()
-    r, db = direct_runner(arr, tmp_path, claude=claude, clock=clock, glossary=True, batch_api=True)
+    r, db = direct_runner(arr, tmp_path, claude=claude, clock=clock, glossary=True, batch_api=True, films_direct=False)
     claude.batches = FakeBatches(batch_answer, clock, 60.0)
     r.run_once()
     assert db.get("movie:1")["status"] == "faerdig"

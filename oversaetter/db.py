@@ -159,6 +159,28 @@ class Database:
         except sqlite3.Error:
             return set()
 
+    def rush_first_episodes(self, n: int) -> set[str]:
+        """De første n ønskede afsnit pr. serie (i den rækkefølge, guiden sendte dem) inden for RUSH_DAYS dage."""
+        if n <= 0:
+            return set()
+        since = (now() - timedelta(days=self.RUSH_DAYS)).isoformat(timespec="seconds")
+        try:
+            rows = self.conn.execute(
+                "SELECT r.key, i.series_id FROM rush r LEFT JOIN items i ON i.key = r.key "
+                "WHERE r.added_at >= ? AND r.key LIKE 'episode:%' ORDER BY r.rowid",
+                (since,),
+            ).fetchall()
+        except sqlite3.Error:
+            return set()
+        seen: dict[object, int] = {}
+        out = set()
+        for key, series_id in rows:
+            group = series_id if series_id is not None else key
+            if seen.get(group, 0) < n:
+                seen[group] = seen.get(group, 0) + 1
+                out.add(key)
+        return out
+
     def get(self, key: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM items WHERE key = ?", (key,)).fetchone()
 

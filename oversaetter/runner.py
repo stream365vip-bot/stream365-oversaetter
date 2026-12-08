@@ -588,7 +588,7 @@ class Runner:
             context_for=self.context_for,
             glossaries_for=self.glossaries_for,
             batch_ids=DbBatchIds(self.db, on_save=self._batch_saved),
-            no_batch=None if self.cfg.rush_batch else (lambda key: key in self.db.rush_keys()),
+            no_batch=self._no_batch,
         )
         out = direct.translate(cand, en, desc, label, by_name)
         self.db.upsert(cand.key, en_hi=int(out.en_hi))
@@ -643,6 +643,19 @@ class Runner:
         except Exception as e:
             log.warning("Udgivelse: kunne ikke slå %s op (%s) - beder Plex scanne som før", cand.title, e)
             return False
+
+    def _no_batch(self, key: str) -> str | None:
+        """Hvorfor titlen skal oversættes direkte uden batch - eller None (batch som normalt).
+
+        Film altid (FILMS_DIRECT); ønsker fra guiden alle (RUSH_BATCH=false) eller de første RUSH_DIRECT_EPISODES
+        afsnit pr. serie."""
+        if self.cfg.films_direct and key.startswith("movie:"):
+            return "film oversættes med det samme"
+        if not self.cfg.rush_batch:
+            return "ønsket i guiden" if key in self.db.rush_keys() else None
+        if key.startswith("episode:") and key in self.db.rush_first_episodes(self.cfg.rush_direct_episodes):
+            return f"et af de første {self.cfg.rush_direct_episodes} ønskede afsnit"
+        return None
 
     def _batch_saved(self, batch_id: str | None) -> None:
         if batch_id is None:

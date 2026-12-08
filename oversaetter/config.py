@@ -175,6 +175,11 @@ class Config:
     batch_timeout_minutes: float = 90.0  # så længe ventes der på batchen, før den aflyses og resten oversættes direkte
     # 6.12.2026: ønsker fra guiden bruger også batch (halv pris). False = som før: direkte til fuld pris.
     rush_batch: bool = True
+    # 8.12.2026 (Jesper): film oversættes altid med det samme uden batch (fuld pris, ca. 0,6 USD mere pr. film).
+    films_direct: bool = True
+    # 8.12.2026 (Jesper): ved et ønsket afsnit-ønske oversættes de første RUSH_DIRECT_EPISODES afsnit pr. serie direkte,
+    # så kunden kan begynde at se; resten går i batch. 0 = alle ønskede afsnit i batch (som RUSH_BATCH=true før).
+    rush_direct_episodes: int = 3
     # 6.12.2026: har serien en ordliste, bedes modellen kun om det nye i afsnittet - og slet ikke, når afsnittet
     # ikke har nye navne. False = som før: hele ordlisten laves forfra for hvert afsnit.
     glossary_reuse: bool = True

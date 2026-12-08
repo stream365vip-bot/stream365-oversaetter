@@ -173,7 +173,7 @@ THINK_FIRST = (
 
 
 # Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
-EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register", "direkte", "cache1h", "alt-batch")
+EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register", "direkte", "cache1h", "alt-batch", "kompakt")
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
 IDIOM_RULE = """Idiomatic Danish - critical rule
@@ -730,10 +730,11 @@ def anthropic_params(
         "max_tokens": MAX_TOKENS,
         "system": sys_param,
         "messages": [{"role": "user", "content": user}],
-        "output_config": {
-            "effort": effort or "medium",
-            "format": {"type": "json_schema", "schema": schema or OUTPUT_SCHEMA},
-        },
+        "output_config": (
+            {"effort": effort or "medium"}
+            if schema == TEXT_FORMAT  # --ekstra kompakt: fri tekst "nr|tekst", intet JSON-skema
+            else {"effort": effort or "medium", "format": {"type": "json_schema", "schema": schema or OUTPUT_SCHEMA}}
+        ),
     }
 
 
@@ -917,6 +918,35 @@ def parse_lines(text: str) -> list:
     if not isinstance(lines, list):
         raise ValueError('"lines" mangler eller er ikke en liste')
     return lines
+
+
+TEXT_FORMAT = "text"  # schema-værdi: svaret er linjer "nr|tekst" (oversaet-test --ekstra kompakt, 8.12.2026)
+COMPACT_RULE = (
+    "Reply ONLY with one line per cue in the form <number>|<Danish text>, with exactly one line for every number "
+    'in "lines" and no others - no JSON, no other text. Write a line break inside a cue as \\n.'
+)
+_JSON_RULE = re.compile(r'Reply ONLY with JSON of the form \{"lines".*?and no others\.', re.S)
+_JSON_ASK = 'reply with JSON {"lines":[{"i":..,"da":".."}]}.'
+_COMPACT_ASK = "reply with one line per cue: <number>|<Danish text>."
+
+
+def compact_system(system: str) -> str:
+    """Systeminstruksen med svarformatet "nr|tekst" i stedet for JSON (--ekstra kompakt)."""
+    return _JSON_RULE.sub(lambda _m: COMPACT_RULE, system)
+
+
+def parse_compact(text: str) -> list:
+    """Linjer "nr|tekst" som samme liste som parse_lines. En linje uden "nr|" hører til replikken før."""
+    items: list[dict] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        m = re.match(r"^\s*(\d+)\s*\|(.*)$", line)
+        if m:
+            items.append({"i": int(m.group(1)), "da": m.group(2).strip()})
+        elif line.strip() and items and not line.strip().startswith("```"):
+            items[-1]["da"] += "\n" + line.strip()
+    if not items:
+        raise ValueError('ingen linjer på formen "nr|tekst" i svaret')
+    return items
 
 
 def clean_da(text: str) -> str:
@@ -1166,6 +1196,7 @@ def translate_all(
     notes: list[str] | None = None,
     batch_api: BatchApi | None = None,
     first_direct: bool = True,
+    compact: bool = False,
 ) -> TranslateResult:
     """Oversæt alle replikker i bidder.
 
@@ -1200,10 +1231,21 @@ def translate_all(
         with lock:
             pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
             user = build_user(en, da, start, end, pairs, notes)
+            if compact:
+                user = user.replace(_JSON_ASK, _COMPACT_ASK)
             result.calls += 1
         try:
             reply = call_with_timeout(
-                ask_model, timeout, provider, client, use_model, effort, system, user, None, cache
+                ask_model,
+                timeout,
+                provider,
+                client,
+                use_model,
+                effort,
+                system,
+                user,
+                TEXT_FORMAT if compact else None,
+                cache,
             )
         except TimeoutError:
             return {}, [f"intet svar inden for {timeout:g} sekunder (timeout)"], False
@@ -1233,9 +1275,9 @@ def translate_all(
         if reply.stop != "ok":
             return {}, [f"svaret blev afbrudt (stop={reply.stop})"], reply.stop == "refusal"
         try:
-            lines = parse_lines(reply.text)
+            lines = parse_compact(reply.text) if compact else parse_lines(reply.text)
         except (ValueError, TypeError) as e:
-            return {}, [f"ugyldig JSON ({e})"], False
+            return {}, [f"ugyldigt svar ({e})" if compact else f"ugyldig JSON ({e})"], False
         wanted = set(range(start + 1, end + 1))
         return (*valid_lines(lines, wanted, {p + 1 for p in empty_ok if start <= p < end}), False)
 
@@ -1368,8 +1410,10 @@ def translate_all(
             end = min(n, start + size)
             pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
             user = build_user(en, da, start, end, pairs, notes)
+            if compact:
+                user = user.replace(_JSON_ASK, _COMPACT_ASK)
             params = (
-                anthropic_params(model, effort, system, user, None, cache)
+                anthropic_params(model, effort, system, user, TEXT_FORMAT if compact else None, cache)
                 if provider == "anthropic"
                 else chat_params(provider, model, effort, system, user)
             )
@@ -1573,6 +1617,9 @@ def run_translate_test(
         switches += f", takst {service_tier}"
     if fix_round:
         switches += ", rettelsesrunde on"
+    if "kompakt" in extras and provider != "anthropic":
+        log.error("--ekstra kompakt virker kun med --provider anthropic")
+        return 2
 
     started = clock()
     log.info("oversaet-test: %d replikker, %s/%s, bidder af %d, %s", len(en_cues), provider, model, batch, switches)
@@ -1614,6 +1661,8 @@ def run_translate_test(
                 ),
             )
         system = build_system(prompt, provider, ctx_text, wordlist, extras)
+        if "kompakt" in extras:
+            system = compact_system(system)
         res = translate_all(
             en,
             provider,
@@ -1628,6 +1677,7 @@ def run_translate_test(
             cache="1h" if cache and "cache1h" in extras else cache,
             notes=notes,
             first_direct="alt-batch" not in extras,
+            compact="kompakt" in extras,
             batch_api=(
                 GeminiBatchApi(getattr(raw_client, "api_key", ""), batch_timeout, sleep=sleep, clock=clock)
                 if batch_api and provider == "gemini"

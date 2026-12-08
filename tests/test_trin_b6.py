@@ -69,6 +69,7 @@ def setup(arr, tmp_path, answer=danish, ready_after=60.0, **kw):
     clock = Clock()
     claude = FakeAnthropic()
     kw.setdefault("batch_api", True)
+    kw.setdefault("films_direct", False)  # 8.12.2026: batch-testene bruger en film - film går ellers direkte
     r, db = runner(arr, tmp_path, claude=claude, clock=clock, **kw)
     claude.batches = DbBatches(answer, clock, db, ready_after)
     return r, db, claude
@@ -222,7 +223,7 @@ def test_unknown_or_expired_saved_batch_is_cleared_and_sent_again(arr, tmp_path,
     english = arr.movies[1]["subtitles"]
     clock = Clock()
     claude = FakeAnthropic()
-    r, db = runner(arr, tmp_path, claude=claude, clock=clock, batch_api=True)
+    r, db = runner(arr, tmp_path, claude=claude, clock=clock, batch_api=True, films_direct=False)
     claude.batches = GoneBatches(danish, clock, db, how=how)
     r.run_once()  # søgning og oversættelse - derefter lades der, som om en gemt batch venter
     arr.movies[1]["subtitles"] = english

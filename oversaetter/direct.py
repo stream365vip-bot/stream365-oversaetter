@@ -22,7 +22,7 @@ import subprocess
 import time
 from dataclasses import dataclass, replace
 
-from . import hi
+from . import hi, laesetid
 from .checks import FLAG_TEXT, EnglishIndex, check_all, count_info, fix_flags, plain
 from .clients import ApiError, Bazarr
 from .config import BATCH_FACTOR, Config, model_price
@@ -81,6 +81,11 @@ text>"}}]}}."""
 FIX_REGISTER_RULE = """Keep the register of the English line. Never make a swear word, an insult or a vulgar \
 expression milder than it is, and keep a pun or wordplay that works in Danish. If the only way to follow the \
 flag (for example a glossary term) would soften the line or break a pun, return the line unchanged."""
+
+
+def reading_extras(cfg: Config) -> tuple[str, ...]:
+    """Ekstra regler i systeminstruksen fra indstillingerne (9.12.2026: READING_BUDGET giver tegnbudget-reglen)."""
+    return ("tegnbudget",) if cfg.reading_budget else ()
 
 
 class NoEnglish(Exception):
@@ -538,13 +543,23 @@ class DirectTranslator:
                 hi_result.notes,
                 cfg.glossary_reuse,
                 glossary_batch,
+                keep_nicknames=cfg.keep_nicknames,
             )
             if glossary_batch is not None:
                 # ventetiden på ordlistens batch tæller ikke med i TRANSLATE_TIMEOUT_MINUTES
                 deadline += max(0.0, self.clock() - glossary_started)
             outcome.glossary = wordlist
             outcome.glossary_terms = len(wordlist.terms) if wordlist is not None else None
-        system = build_system(cfg.prompt_version, "anthropic", context, wordlist)
+        extras = reading_extras(cfg)
+        system = build_system(cfg.prompt_version, "anthropic", context, wordlist, extras)
+        char_budgets = None
+        if "tegnbudget" in extras:  # 9.12.2026 (V3b): loft over antal tegn på de for hurtige replikker
+            char_budgets = laesetid.budgets(en_cues, with_extend=cfg.reading_extend)
+            log.info(
+                "Læsetid: %d af %d replikker får et loft over antal tegn",
+                sum(b is not None for b in char_budgets),
+                len(en_cues),
+            )
         if cfg.compact_format:  # 8.12.2026: svar som "nr|tekst" i stedet for JSON (kombination A)
             system = compact_system(system)
         res = translate_all(
@@ -566,6 +581,7 @@ class DirectTranslator:
             notes=speaker_notes(hi_result, cfg.prompt_version),
             batch_api=batch_api,
             compact=cfg.compact_format,
+            budgets=char_budgets,
         )
         if batch_api is not None and self.batch_ids is not None:
             self.batch_ids.save(cand.key, None)  # svarene er hentet (eller opgivet)
@@ -608,6 +624,7 @@ class DirectTranslator:
         if outcome.removed_empty:
             log.info("%d replikker med kun fyldlyde er fjernet fra filen", outcome.removed_empty)
         da = [replace(en_cues[p], text=res.da[p]) for p in kept]
+        da = self.split_lines(da, "")
         en = [en_cues[p].text for p in kept]
         en_index = EnglishIndex(en_cues)
         bad_words = cfg.bad_words()
@@ -645,6 +662,10 @@ class DirectTranslator:
                     kept_english = {new[p] for p in kept_english if p in new}
                     outcome.removed_empty += len(deleted)
                     log.info("Rettelsesrunde: %d replikker med kun lydbeskrivelse/musik er slettet", len(deleted))
+        da = self.split_lines(da, " efter rettelsesrunden")
+        if cfg.reading_extend:  # 9.12.2026 (V3b): for hurtige replikker står op til 1 s længere
+            da, extended = laesetid.extend(da)
+            log.info("Læsetid: %d replikker står længere på skærmen (højst 1 s)", extended)
         after = fix_flags(check_all(da, en_index, cfg.max_line_chars, bad_words, wordlist, strict, speed))
         outcome.flags_after = len([p for p in after if p not in kept_english])
 
@@ -656,6 +677,16 @@ class DirectTranslator:
         outcome.ok = True
         outcome.cost, outcome.seconds = spent["cost"], self.clock() - started
         return outcome
+
+    def split_lines(self, da: list[Cue], when: str) -> list[Cue]:
+        """SPLIT_LONG_LINES (9.12.2026): linjer over MAX_LINE_CHARS deles i to, så de ikke koster en rettelse."""
+        if not self.cfg.split_long_lines:
+            return da
+        out = [replace(c, text=laesetid.split_long_lines(c.text, self.cfg.max_line_chars)) for c in da]
+        changed = sum(a.text != b.text for a, b in zip(da, out, strict=True))
+        if changed:
+            log.info("Linjer over %d tegn delt i to%s: %d replikker", self.cfg.max_line_chars, when, changed)
+        return out
 
     def glossary_batch_api(self, cand: Candidate, batch_api: BatchApi | None) -> BatchApi | None:
         """GLOSSARY_BATCH=true: ordliste-kaldet for et afsnit som sin egen Message Batch (halv pris).

@@ -201,6 +201,15 @@ class Config:
     # 8.12.2026 (kombination A): ordlisten laves af en billigere model. Tom = samme model/effort som oversættelsen.
     glossary_model: str = "claude-haiku-5-5"
     glossary_effort: str = "high"
+    # 9.12.2026 kl. 19:05 (Jesper, V3b efter blindtest runde 9 og tv-test): læsetid i driften.
+    # READING_BUDGET: for hurtige replikker (over 17 tegn/sek.) får et loft over antal tegn med til modellen.
+    reading_budget: bool = True
+    # READING_EXTEND: for hurtige replikker bliver stående op til 1 s længere ind i pausen (starttid uændret).
+    reading_extend: bool = True
+    # SPLIT_LONG_LINES: en linje over MAX_LINE_CHARS deles gratis i to før kontrollen (ingen rettelsesrunde for den).
+    split_long_lines: bool = True
+    # KEEP_NICKNAMES: ordlisten beholder øgenavne, en person kaldes (Buzzard, ikke "Gribben").
+    keep_nicknames: bool = True
 
     max_line_chars: int = 42
     proofread_batch: int = 50

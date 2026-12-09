@@ -17,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
-from . import hi, ordliste
+from . import hi, laesetid, ordliste
 from .checks import (
     INFO_FLAGS,
     INTERJECTIONS,
@@ -173,7 +173,28 @@ THINK_FIRST = (
 
 
 # Forsøg med Sonnet (5.12.2026, kun oversaet-test --ekstra). Driften sender ingen af dem.
-EXTRAS = ("think", "idiom", "examples", "nothink", "navne", "register", "direkte", "cache1h", "alt-batch", "kompakt")
+EXTRAS = (
+    "think",
+    "idiom",
+    "examples",
+    "nothink",
+    "navne",
+    "register",
+    "direkte",
+    "cache1h",
+    "alt-batch",
+    "kompakt",
+    "forlaeng",
+    "tegnbudget",
+)
+# 9.12.2026 (læsetid, kun oversaet-test --ekstra tegnbudget): replikker med "max" skal holdes inden for loftet.
+BUDGET_RULE = (
+    'Some cues in "lines" have "max": the most characters (spaces included, a line break counts as one) the Danish '
+    "text may have, so the viewer can read it in time. Keep those cues within max by condensing like a professional "
+    "subtitler: drop filler words, hesitations, repetitions and redundant phrasing; keep names, numbers, facts, "
+    'jokes and the point of the line. Never drop a sentence that carries meaning. Cues without "max" are '
+    "translated as usual."
+)
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
 IDIOM_RULE = """Idiomatic Danish - critical rule
@@ -228,6 +249,8 @@ def build_system(
         parts.append(THINK_LINE)
     if "direkte" in extras:  # 8.12.2026: Anthropics forslag til mindre tænkning end effort low
         parts.append(DIRECT_LINE)
+    if "tegnbudget" in extras:  # 9.12.2026: loft over antal tegn på de hurtige replikker
+        parts.append(BUDGET_RULE)
     return "\n\n".join(parts)
 
 
@@ -1083,16 +1106,28 @@ class Glossary:
 
 
 def build_user(
-    en: list[str], da: list[str | None], start: int, end: int, glossary: list, notes: list[str] | None = None
+    en: list[str],
+    da: list[str | None],
+    start: int,
+    end: int,
+    glossary: list,
+    notes: list[str] | None = None,
+    budgets: list[int | None] | None = None,
 ) -> str:
-    """notes: de engelske replikker med talernavne som note ("[Rick] Let's go."), sendes i stedet for en (trin B4)."""
+    """notes: de engelske replikker med talernavne som note ("[Rick] Let's go."), sendes i stedet for en (trin B4).
+
+    budgets (9.12.2026, --ekstra tegnbudget): loft over antal tegn pr. replik; sendes som "max" i "lines".
+    """
     before = range(max(0, start - CONTEXT_BEFORE), start)
     en = notes or en
     payload = {
         "glossary": glossary,
         # 6.12.2026: også uden færdig dansk tekst (batch og parallelle bidder) - så halve sætninger kan forstås
         "context_before": [{"i": p + 1, "en": en[p]} | ({"da": da[p]} if da[p] is not None else {}) for p in before],
-        "lines": [{"i": p + 1, "en": en[p]} for p in range(start, end)],
+        "lines": [
+            {"i": p + 1, "en": en[p]} | ({"max": budgets[p]} if budgets and budgets[p] is not None else {})
+            for p in range(start, end)
+        ],
         "context_after": [{"i": p + 1, "en": en[p]} for p in range(end, min(len(en), end + CONTEXT_AFTER))],
     }
     return (
@@ -1209,6 +1244,7 @@ def translate_all(
     batch_api: BatchApi | None = None,
     first_direct: bool = True,
     compact: bool = False,
+    budgets: list[int | None] | None = None,
 ) -> TranslateResult:
     """Oversæt alle replikker i bidder.
 
@@ -1242,7 +1278,7 @@ def translate_all(
             return {}, ["tidsgrænsen for hele filen er nået"], False
         with lock:
             pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
-            user = build_user(en, da, start, end, pairs, notes)
+            user = build_user(en, da, start, end, pairs, notes, budgets)
             if compact:
                 user = user.replace(_JSON_ASK, _COMPACT_ASK)
             result.calls += 1
@@ -1421,7 +1457,7 @@ def translate_all(
         for k, start in rest:
             end = min(n, start + size)
             pairs = glossary.pairs(en, da, start, start - CONTEXT_BEFORE, fallback, end)
-            user = build_user(en, da, start, end, pairs, notes)
+            user = build_user(en, da, start, end, pairs, notes, budgets)
             if compact:
                 user = user.replace(_JSON_ASK, _COMPACT_ASK)
             params = (
@@ -1639,6 +1675,8 @@ def run_translate_test(
     log.info("oversaet-test: %d replikker, %s/%s, bidder af %d, %s", len(en_cues), provider, model, batch, switches)
     en = [c.text for c in en_cues]
     notes = speaker_notes(hi_result, prompt)
+    # 9.12.2026 (læsetid): loft over antal tegn på replikker, der er for hurtige - også efter en forlængelse
+    char_budgets = laesetid.budgets(en_cues, with_extend="forlaeng" in extras) if "tegnbudget" in extras else None
     call_timeout = max(1.0, cfg.proofread_call_timeout_minutes * 60)
     if service_tier == "flex":
         call_timeout = max(call_timeout, FLEX_TIMEOUT)
@@ -1692,6 +1730,7 @@ def run_translate_test(
             notes=notes,
             first_direct="alt-batch" not in extras,
             compact="kompakt" in extras,
+            budgets=char_budgets,
             batch_api=(
                 GeminiBatchApi(getattr(raw_client, "api_key", ""), batch_timeout, sleep=sleep, clock=clock)
                 if batch_api and provider == "gemini"
@@ -1705,6 +1744,16 @@ def run_translate_test(
         return 2
     kept, fallback = drop_empty(res.da, res.fallback)
     da_cues: list[Cue] = [replace(en_cues[p], text=res.da[p]) for p in kept]
+    speed_lines = [f"Læsehastighed engelsk: {laesetid.speed(en_cues).text()}"]
+    if char_budgets is not None:
+        within = sum(1 for p in kept if char_budgets[p] is not None and laesetid.chars(res.da[p]) <= char_budgets[p])
+        given = sum(b is not None for b in char_budgets)
+        speed_lines.append(f"Tegnbudget: {given} af {len(en_cues)} replikker fik et loft, {within} holdt sig inden for")
+    if "forlaeng" in extras:  # 9.12.2026: for hurtige replikker bliver stående længere (ind i pausen)
+        speed_lines.append(f"Læsehastighed dansk før forlængelse: {laesetid.speed(da_cues).text()}")
+        da_cues, extended = laesetid.extend(da_cues)
+        speed_lines.append(f"Forlænget: {extended} replikker (højst {laesetid.MAX_EXTEND_MS / 1000:g} s)")
+    speed_lines.append(f"Læsehastighed dansk: {laesetid.speed(da_cues).text()}")
     write_file_atomic(out, da_cues)  # ingen kreditlinje i testfilen
     elapsed = clock() - started
 
@@ -1901,6 +1950,7 @@ def run_translate_test(
             f"Informationsflag (sendes ikke til rettelse): {count_info(flags)}"
             + (" (" + ", ".join(f"{k}={v}" for k, v in info_counts.most_common()) + ")" if info_counts else ""),
             *(["Eksempler:", *examples[:10]] if examples else []),
+            *speed_lines,
             *fix_lines,
             f"Faldt tilbage til engelsk: {len(fallback)}"
             + (f" (replik {_numbers([p + 1 for p in fallback])})" if fallback else ""),
@@ -1980,4 +2030,36 @@ def count_formats(da_path: str, client, model: str = "claude-opus-5-5", out=prin
         out(f"  {name:28s} {n:7d} tokens  {n / len(texts):5.1f} pr. replik  {100 * n / first:5.1f} %")
     pure = counts["kun teksten"]
     out(f"Indpakningen i dag: {first - pure} tokens = {100 * (first - pure) / first:.0f} % af det synlige svar")
+    return 0
+
+
+def run_reading_time(da_path: str, out: str | None = None, out_print=print) -> int:
+    """oversaet laesetid (9.12.2026): læsehastigheden i en dansk fil, og med --ud en kopi med forlænget visningstid.
+
+    Gratis (ingen kald). Bruges til at forlænge allerede oversatte testfiler og til at se dem på tv.
+    """
+    try:
+        cues = read_file(da_path)
+    except OSError as e:
+        log.error("Kan ikke læse %s (%s)", da_path, e.strerror or type(e).__name__)
+        return 2
+    if not cues:
+        log.error("Der er ingen replikker i %s", da_path)
+        return 2
+    lines = [f"Fil: {da_path}", f"Læsehastighed: {laesetid.speed(cues).text()}"]
+    if out:
+        if os.path.abspath(out) == os.path.abspath(da_path):
+            log.error("--ud må ikke være den samme fil som --da")
+            return 2
+        if os.path.exists(out):
+            log.error("%s findes allerede - vælg et nyt filnavn", out)
+            return 2
+        longer, extended = laesetid.extend(cues)
+        write_file_atomic(out, longer)
+        lines += [
+            f"Forlænget: {extended} replikker (højst {laesetid.MAX_EXTEND_MS / 1000:g} s, starttider uændrede)",
+            f"Læsehastighed efter: {laesetid.speed(longer).text()}",
+            f"Skrevet: {out}",
+        ]
+    out_print("\n".join(lines))
     return 0

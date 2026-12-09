@@ -62,3 +62,24 @@ def test_laesetid_command_writes_a_longer_copy(tmp_path):
     assert read_file(str(tmp_path / "b.da.srt"))[0].end == 3000
     assert "Forlænget: 1 replikker" in printed[0]
     assert run_reading_time(str(da), str(tmp_path / "b.da.srt"), printed.append) == 2  # findes allerede
+
+
+def test_split_long_single_line_at_comma_and_keeps_position():
+    out = laesetid.split_long_lines("{\\an5}Selv hvis jeg sagde ja, ville jeg ikke hjælpe dig med det.")
+    assert out == "{\\an5}Selv hvis jeg sagde ja,\nville jeg ikke hjælpe dig med det."
+
+
+def test_split_rebalances_two_lines_and_italics():
+    out = laesetid.split_long_lines("<i>Han vil trække den 27 tons tunge tromle med en</i>\n<i>bulldozer</i>")
+    a, b = out.split("\n")
+    assert a.startswith("<i>") and b.endswith("</i>") and max(len(a), len(b)) - 7 <= 42
+    assert out.replace("<i>", "").replace("</i>", "").replace("\n", " ") == (
+        "Han vil trække den 27 tons tunge tromle med en bulldozer"
+    )
+
+
+def test_split_leaves_short_dialog_and_three_lines_alone():
+    assert laesetid.split_long_lines("Kort.") == "Kort."
+    dialog = "- Jeg ved, alle er oprevne, og det forstår jeg godt, ja.\n- Jep."
+    assert laesetid.split_long_lines(dialog) == dialog
+    assert laesetid.split_long_lines("a\nb\n" + "x " * 30) == "a\nb\n" + "x " * 30

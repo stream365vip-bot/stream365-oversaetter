@@ -187,13 +187,16 @@ EXTRAS = (
     "forlaeng",
     "tegnbudget",
 )
-# 9.12.2026 (læsetid, kun oversaet-test --ekstra tegnbudget): replikker med "max" skal holdes inden for loftet.
+# 9.12.2026 (læsetid, kun oversaet-test --ekstra tegnbudget); skærpet kl. 09:27 efter blindtest runde 9:
+# intet indholdstab, hellere over loftet.
 BUDGET_RULE = (
     'Some cues in "lines" have "max": the most characters (spaces included, a line break counts as one) the Danish '
-    "text may have, so the viewer can read it in time. Keep those cues within max by condensing like a professional "
-    "subtitler: drop filler words, hesitations, repetitions and redundant phrasing; keep names, numbers, facts, "
-    'jokes and the point of the line. Never drop a sentence that carries meaning. Cues without "max" are '
-    "translated as usual."
+    "text should have, so the viewer can read it in time. Get close to max by condensing like a professional "
+    "subtitler: drop filler words, hesitations, repetitions and redundant phrasing, and use shorter Danish words. "
+    "Never drop or change names, nicknames, titles, places, numbers, objects or the word that carries the point of "
+    "the line, and never change what happens or who does what. If max cannot be reached without losing any of "
+    "that, go over max - meaning always comes before length. The Danish must stay grammatical and natural. Cues "
+    'without "max" are translated as usual.'
 )
 # Anthropics råd til Sonnet 5.5 ved JSON-svar: linjen skal stå allersidst i systeminstruksen.
 THINK_LINE = "Think the problem through before you answer."
@@ -1750,6 +1753,11 @@ def run_translate_test(
     kept, fallback = drop_empty(res.da, res.fallback)
     da_cues: list[Cue] = [replace(en_cues[p], text=res.da[p]) for p in kept]
     speed_lines = [f"Læsehastighed engelsk: {laesetid.speed(en_cues).text()}"]
+    if "tegnbudget" in extras:  # 9.12.2026: forkortede replikker samlet på én linje over 42 tegn deles i to
+        split = [laesetid.split_long_lines(c.text, cfg.max_line_chars) for c in da_cues]
+        changed = sum(a != c.text for a, c in zip(split, da_cues, strict=True))
+        da_cues = [replace(c, text=t) for c, t in zip(da_cues, split, strict=True)]
+        speed_lines.append(f"Linjer over {cfg.max_line_chars} tegn delt i to: {changed} replikker")
     if char_budgets is not None:
         within = sum(1 for p in kept if char_budgets[p] is not None and laesetid.chars(res.da[p]) <= char_budgets[p])
         given = sum(b is not None for b in char_budgets)

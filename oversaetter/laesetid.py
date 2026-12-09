@@ -14,6 +14,7 @@ og sammen:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
 
 from .checks import plain
@@ -89,3 +90,46 @@ def speed(cues: list[Cue], cps: float = TARGET_CPS) -> Speed:
     if not rates:
         return Speed(len(cues), total, 0.0, 0.0)
     return Speed(len(cues), total, sum(r > cps for r in rates) / len(rates), sum(r > 20 for r in rates) / len(rates))
+
+
+# --- linjer over 42 tegn (9.12.2026 kl. 09:27, Jesper efter blindtest runde 9) -------------------------------
+# Når modellen forkorter, samler den nogle gange replikken på én linje over 42 tegn. Den deles gratis i to.
+_POS = re.compile(r"^(\{\\an\d\})")
+_ITALIC = re.compile(r"^<i>(.*)</i>$")
+_BREAK_AFTER = ",.?!:;…"
+
+
+def _best_split(text: str, max_chars: int) -> tuple[str, str] | None:
+    """Del teksten ved det mellemrum, der giver de mest lige lange linjer (gerne efter et tegn), begge <= max."""
+    best = None
+    for i, ch in enumerate(text):
+        if ch != " ":
+            continue
+        a, b = text[:i].rstrip(), text[i + 1 :].lstrip()
+        if not a or not b or len(a) > max_chars or len(b) > max_chars:
+            continue
+        score = abs(len(a) - len(b)) - (12 if a[-1] in _BREAK_AFTER else 0)
+        if best is None or score < best[0]:
+            best = (score, a, b)
+    return None if best is None else (best[1], best[2])
+
+
+def split_long_lines(text: str, max_chars: int = 42) -> str:
+    """En replik med en linje over max_chars deles om til to linjer. Dialog med "- " og tre linjer røres ikke."""
+    m = _POS.match(text)
+    pos, body = (m.group(1), text[m.end() :]) if m else ("", text)
+    lines = body.split("\n")
+    if all(len(plain(x)) <= max_chars for x in lines) or len(lines) > 2:
+        return text
+    if any(x.lstrip().startswith("-") for x in lines):
+        return text  # to talere: hver sin linje
+    italic = all(_ITALIC.match(x) for x in lines)
+    words = " ".join(_ITALIC.match(x).group(1) if italic else x for x in lines)
+    if "<" in words or "{" in words:
+        return text  # andre koder midt i teksten: lad være
+    parts = _best_split(" ".join(words.split()), max_chars)
+    if parts is None:
+        return text
+    if italic:
+        parts = tuple(f"<i>{x}</i>" for x in parts)
+    return pos + "\n".join(parts)

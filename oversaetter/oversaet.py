@@ -945,7 +945,12 @@ def restore_position(en: str, da: str) -> str:
 
 
 def parse_compact(text: str) -> list:
-    """Linjer "nr|tekst" som samme liste som parse_lines. En linje uden "nr|" hører til replikken før."""
+    """Linjer "nr|tekst" som samme liste som parse_lines. En linje uden "nr|" hører til replikken før.
+
+    Er svaret et JSON-objekt (modellen holdt fast i det gamle format), læses det med parse_lines.
+    """
+    if text.lstrip().lstrip("`").removeprefix("json").lstrip().startswith("{"):
+        return parse_lines(text)  # svarede modellen alligevel med JSON, bruges det (ingen omkørsel)
     items: list[dict] = []
     for line in text.replace("\r\n", "\n").split("\n"):
         m = re.match(r"^\s*(\d+)\s*\|(.*)$", line)

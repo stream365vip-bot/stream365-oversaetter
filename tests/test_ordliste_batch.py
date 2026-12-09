@@ -120,7 +120,8 @@ def test_episode_gets_the_glossary_from_a_batch(arr, tmp_path, caplog):
     assert [x["custom_id"] for x in claude.batches.requests] == [GLOSSARY_BATCH_ID]
     assert json.loads(row["glossary"])["terms"][0]["da"] == "Store Mike"
     assert '"Big Mike" -> "Store Mike"' in claude.of("oversæt")[-1]["system"][0]["text"]
-    half = model_price(MODEL, 9000, 400, factor=BATCH_FACTOR)
+    assert claude.batches.requests[0]["params"]["model"] == "claude-haiku-5-5"  # kombination A, 8.12.2026
+    half = model_price("claude-haiku-5-5", 9000, 400, factor=BATCH_FACTOR)
     costs = [c for (c,) in db.conn.execute("SELECT cost_usd FROM spend WHERE item_key = 'episode:5'")]
     assert any(c == pytest.approx(half) for c in costs)
     assert any("Ordliste: kaldet sendes som batch til halv pris" in rec.message for rec in caplog.records)

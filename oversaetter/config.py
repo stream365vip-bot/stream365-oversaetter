@@ -18,7 +18,16 @@ PROOFREAD_KEYS = (
 TRANSLATE_MODES = ("direct", "lingarr")
 PROMPT_VERSIONS = ("v3", "v4")
 # Felter hvor en tom værdi i .env betyder "slået fra" i stedet for "brug standard".
-EMPTY_ALLOWED = ("credit_text", "feed_url", "status_url", "qbittorrent_url", "status_mount_file", "status_docker")
+EMPTY_ALLOWED = (
+    "credit_text",
+    "glossary_model",
+    "glossary_effort",
+    "feed_url",
+    "status_url",
+    "qbittorrent_url",
+    "status_mount_file",
+    "status_docker",
+)
 
 # Priser i USD pr. million tokens (ind, ud) til testtilstanden oversaet-test. Ukendt model = "pris ukendt".
 MODEL_PRICES: dict[str, tuple[float, float]] = {
@@ -186,6 +195,12 @@ class Config:
     # 6.12.2026: ordliste-kaldet for afsnit sendes som en Message Batch (halv pris, nogle minutters ventetid).
     # Kun når titlen i forvejen bruger batch (BATCH_API). Film får altid ordlisten direkte. False = altid direkte.
     glossary_batch: bool = True
+    # 8.12.2026 (Jesper, kombination A efter blindtest runde 8): svaret kommer som linjer "nr|tekst" i stedet for JSON
+    # (ca. 26 % færre tokens ud). False = som før: JSON.
+    compact_format: bool = True
+    # 8.12.2026 (kombination A): ordlisten laves af en billigere model. Tom = samme model/effort som oversættelsen.
+    glossary_model: str = "claude-haiku-5-5"
+    glossary_effort: str = "high"
 
     max_line_chars: int = 42
     proofread_batch: int = 50

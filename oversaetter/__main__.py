@@ -200,7 +200,8 @@ def main(argv: list[str] | None = None) -> int:
         help="forsøg, adskilt med komma: think, idiom, examples (Sonnet), nothink (Gemini uden tænk først-linjen), "
         "navne (ordlisten beholder øgenavne, en person kaldes), register (rettelsesrunden må ikke tæmme sproget), "
         "direkte (Opus: 'Answer directly without deliberating.'), cache1h (prompt-cache i 1 time), "
-        "alt-batch (også bid 1 i batchen), kompakt (svar som linjer nr|tekst i stedet for JSON)",
+        "alt-batch (også bid 1 i batchen), kompakt (svar som linjer nr|tekst i stedet for JSON), "
+        "forlaeng (for hurtige replikker står op til 1 s længere), tegnbudget (loft over tegn på hurtige replikker)",
     )
     o.add_argument("--ordliste-model", help="anden model til ordlisten, fx claude-haiku-5-5 (standard: --model)")
     o.add_argument("--ordliste-effort", choices=("low", "medium", "high"), help="effort til --ordliste-model")
@@ -215,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
     tf = sub.add_parser("tael-format", help="tæl gratis, hvor mange tokens svaret fylder i forskellige formater")
     tf.add_argument("--da", required=True, help="færdig dansk .srt (fx et resultat fra oversaet-test)")
     tf.add_argument("--model", default="claude-opus-5-5")
+    lt = sub.add_parser("laesetid", help="læsehastighed i en dansk fil; med --ud en kopi med længere visningstid")
+    lt.add_argument("--da", required=True, help="dansk .srt")
+    lt.add_argument("--ud", help="skriv en kopi, hvor for hurtige replikker bliver stående op til 1 s længere")
     g = sub.add_parser("glem", help="slet en films række i databasen, så den behandles forfra")
     g.add_argument("what", help='titel, TMDB-id eller nøgle, fx "Idiots", 12345 eller movie:12')
     g.add_argument(
@@ -232,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
         from .oversaet import count_formats
 
         return count_formats(args.da, make_client(cfg), args.model)
+    if args.cmd == "laesetid":
+        from .oversaet import run_reading_time
+
+        return run_reading_time(args.da, args.ud)
     if args.cmd == "oversaet-test":
         return run_translate_test(
             cfg,

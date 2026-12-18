@@ -548,18 +548,75 @@ GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_BATCH_DONE = ("SUCCEEDED", "FAILED", "CANCELLED", "EXPIRED")
 
 
+# 18.12.2026 (Helium-test): undertekster har bandeord, vold og stoffer - Googles justerbare filtre slås fra.
+# Kernebeskyttelser (fx børnesikkerhed) kan ikke slås fra; et blokeret bid giver en fejl og tæller som problem.
+GEMINI_SAFETY_OFF = [
+    {"category": c, "threshold": "BLOCK_NONE"}
+    for c in (
+        "HARM_CATEGORY_HARASSMENT",
+        "HARM_CATEGORY_HATE_SPEECH",
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+        "HARM_CATEGORY_DANGEROUS_CONTENT",
+    )
+]
+GEMINI_MAX_OUTPUT = 32768  # højt nok til, at tænkningen ikke æder hele svaret (Googles råd 18.12.2026)
+
+
 def gemini_request(params: dict) -> dict:
-    """chat_params (OpenAI-form) som en GenerateContentRequest i Googles eget format - til Googles batch."""
+    """chat_params (OpenAI-form) som en GenerateContentRequest i Googles eget format - til Googles batch og --native.
+
+    JSON kun når chat_params beder om det (ikke ved --ekstra kompakt). Temperatur sendes ikke til gemini-helium,
+    som ignorerer den (Googles migrationsnoter 18.12.2026).
+    """
     system = next((m["content"] for m in params["messages"] if m["role"] == "system"), "")
     user = next((m["content"] for m in params["messages"] if m["role"] == "user"), "")
-    config: dict = {"responseMimeType": "application/json", "temperature": params.get("temperature", TEMPERATURE)}
+    config: dict = {"maxOutputTokens": GEMINI_MAX_OUTPUT}
+    if params.get("response_format"):
+        config["responseMimeType"] = "application/json"
+    if "helium" not in str(params.get("model", "")):
+        config["temperature"] = params.get("temperature", TEMPERATURE)
     if params.get("reasoning_effort"):
         config["thinkingConfig"] = {"thinkingLevel": params["reasoning_effort"]}
     return {
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "systemInstruction": {"parts": [{"text": system}]},
         "generationConfig": config,
+        "safetySettings": GEMINI_SAFETY_OFF,
     }
+
+
+class GeminiNative:
+    """oversaet-test --native (18.12.2026): direkte kald til Googles egen API (models/{model}:generateContent).
+
+    Bruges i stedet for den OpenAI-kompatible adresse, fordi kun Googles egen API kender tænkeniveauet "minimal"
+    (Helium). http(metode, sti, json) -> dict kan skiftes ud i tests.
+    """
+
+    native = True
+
+    def __init__(self, api_key: str, call_timeout: float = 300.0, http=None):
+        self.api_key, self.call_timeout = api_key, call_timeout
+        self.http = http or self._http
+
+    def _http(self, method: str, path: str, body: dict | None = None) -> dict:
+        import httpx2 as httpx
+
+        r = httpx.request(
+            method,
+            f"{GEMINI_API}/{path}",
+            json=body,
+            headers={"x-goog-api-key": self.api_key},
+            timeout=self.call_timeout,
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
+        return r.json() if r.content else {}
+
+    def generate(self, params: dict) -> Reply:
+        response = self.http("POST", f"models/{params['model']}:generateContent", gemini_request(params))
+        if not response.get("candidates"):  # blokeret af Googles filtre eller tomt svar
+            raise RuntimeError(f"Google sendte intet svar: {str(response)[:300]}")
+        return gemini_reply(response)
 
 
 def gemini_reply(response: dict) -> Reply:
@@ -783,14 +840,18 @@ def anthropic_reply(response) -> Reply:
     )
 
 
-def chat_params(provider: str, model: str, effort: str | None, system: str, user: str) -> dict:
-    """Parametrene til chat.completions.create - de samme i et direkte kald og i Googles batch."""
+def chat_params(provider: str, model: str, effort: str | None, system: str, user: str, compact: bool = False) -> dict:
+    """Parametrene til chat.completions.create - de samme i et direkte kald og i Googles batch.
+
+    compact (--ekstra kompakt, 18.12.2026 også for Gemini): intet JSON-krav, svaret er linjer "nr|tekst".
+    """
     params = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "response_format": {"type": "json_object"},
         "temperature": TEMPERATURE,
     }
+    if not compact:
+        params["response_format"] = {"type": "json_object"}
     if provider == "gemini" and effort:
         params["reasoning_effort"] = effort
     return params
@@ -810,7 +871,10 @@ def ask_model(
     if provider == "anthropic":
         return anthropic_reply(client.messages.create(**anthropic_params(model, effort, system, user, schema, cache)))
 
-    response = client.chat.completions.create(**chat_params(provider, model, effort, system, user))
+    params = chat_params(provider, model, effort, system, user, compact=schema == TEXT_FORMAT)
+    if getattr(client, "native", False):  # --native: Googles egen API (18.12.2026)
+        return client.generate(params)
+    response = client.chat.completions.create(**params)
     return openai_reply(response)
 
 
@@ -1471,7 +1535,7 @@ def translate_all(
             params = (
                 anthropic_params(model, effort, system, user, TEXT_FORMAT if compact else None, cache)
                 if provider == "anthropic"
-                else chat_params(provider, model, effort, system, user)
+                else chat_params(provider, model, effort, system, user, compact)
             )
             requests.append({"custom_id": str(k), "params": params})
         stats.sent = len(requests)
@@ -1582,6 +1646,7 @@ def run_translate_test(
     glossary_effort: str | None = None,
     service_tier: str | None = None,
     fix_round: bool = False,
+    native: bool = False,
 ) -> int:
     """show_context (--vis-kontekst): filmkonteksten og ordlisten (termer og tiltaler) skrives øverst i rapporten.
 
@@ -1650,6 +1715,8 @@ def run_translate_test(
         except KeyMissing as e:
             log.error("%s", e)
             return 2
+        if native and provider == "gemini":  # 18.12.2026: Googles egen API i stedet for den OpenAI-kompatible
+            client = GeminiNative(getattr(client, "api_key", ""), max(1.0, cfg.proofread_call_timeout_minutes * 60))
     if effort and provider == "deepseek":
         log.warning("--effort bruges ikke hos DeepSeek og ignoreres")
         effort = None
@@ -1675,8 +1742,13 @@ def run_translate_test(
         switches += f", takst {service_tier}"
     if fix_round:
         switches += ", rettelsesrunde on"
-    if "kompakt" in extras and provider != "anthropic":
-        log.error("--ekstra kompakt virker kun med --provider anthropic")
+    if native:
+        switches += ", Googles egen API"
+    if "kompakt" in extras and provider == "deepseek":
+        log.error("--ekstra kompakt virker kun med --provider anthropic eller gemini")
+        return 2
+    if native and (provider != "gemini" or service_tier):
+        log.error("--native virker kun med --provider gemini og uden --service-tier")
         return 2
 
     started = clock()

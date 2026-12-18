@@ -138,12 +138,12 @@ def test_kompakt_answers_as_number_pipe_text(tmp_path, capsys):
     assert "Dansk 120" in open(out).read()
 
 
-def test_kompakt_only_for_anthropic(tmp_path):
+def test_kompakt_not_for_deepseek(tmp_path):
     from tests.test_oversaet import FakeProvider
 
     en = write_long(tmp_path, 10)
-    fake = FakeProvider("gemini", translations)
-    code = run_translate_test(cfg(), en, str(tmp_path / "u.srt"), "gemini", "m", client=fake, extras=("kompakt",))
+    fake = FakeProvider("deepseek", translations)
+    code = run_translate_test(cfg(), en, str(tmp_path / "u.srt"), "deepseek", "m", client=fake, extras=("kompakt",))
     assert code == 2 and fake.requests == []
 
 

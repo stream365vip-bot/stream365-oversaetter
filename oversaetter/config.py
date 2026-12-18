@@ -39,6 +39,7 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-4-hydrogen": (1.50, 7.50),  # listepris 6.12.2026; tænke-tokens tæller som tokens ud
     "gemini-4-neon": (3.0, 15.0),
+    "gemini-helium": (1.50, 7.50),  # listepris 18.12.2026 (afløser Hydrogen); tænke-tokens tæller som tokens ud
 }
 
 
@@ -52,6 +53,7 @@ CACHE_READ_FACTORS: dict[str, float] = {
     "claude-sonnet-5-5": 0.05,
     "gemini-4-hydrogen": 0.05,
     "gemini-4-neon": 0.05,
+    "gemini-helium": 0.05,  # 0,075 af 1,50 USD pr. mio. (18.12.2026)
 }
 # Googles Flex-takst (service_tier=flex): halv pris mod svingende svartid. Kun i oversaet-test (7.12.2026).
 FLEX_FACTOR = 0.5

@@ -176,10 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--model", required=True, help="fx claude-sonnet-5-5, deepseek-v4-pro, gemini-3.8-flash")
     o.add_argument(
         "--effort",
-        choices=("none", "minimal", "low", "medium", "high"),
+        choices=("none", "minimal", "low", "medium", "high", "xhigh"),
         help="ikke for deepseek; none/minimal = mindst mulig tænkning (kun Gemini, og kun hvis modellen tillader det)",
     )
     o.add_argument("--batch", type=int, default=50, help="replikker pr. bid (standard 50)")
+    o.add_argument(
+        "--native",
+        action="store_true",
+        help="kun gemini: Googles egen API i stedet for den OpenAI-kompatible (kræves for effort minimal på Helium)",
+    )
     o.add_argument("--prompt", choices=("v3", "v4"), default="v3", help="instruksen (standard v3)")
     o.add_argument("--context", choices=("on", "off"), default="off", help="filmkontekst fra TMDB (kræver --tmdb-id)")
     o.add_argument("--glossary", choices=("on", "off"), default="off", help="ordliste pr. film før bidderne")
@@ -261,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_id=args.batch_id,
             extras=tuple(x.strip() for x in args.ekstra.split(",") if x.strip()),
             service_tier=args.service_tier,
+            native=args.native,
             fix_round=args.rettelse,
             glossary_model=args.ordliste_model,
             glossary_effort=args.ordliste_effort,
